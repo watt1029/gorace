@@ -1,4 +1,4 @@
-// gorace：Go 静态 data race 检测器（M1：mutex-only 基线）。
+// gorace：Go 静态 data race 检测器（M2：happens-before + 循环展开 + 库中介 spawn）。
 package main
 
 import (
@@ -20,7 +20,6 @@ func main() {
 	}
 	res, err := analyze.Run(dir, analyze.Config{Audit: *audit})
 	if err != nil {
-		
 		fmt.Fprintln(os.Stderr, "gorace:", err)
 		os.Exit(2)
 	}
@@ -35,9 +34,10 @@ func main() {
 		fmt.Printf("  A: %s (%s, site#%d, spawned@%s)\n", iss.A.Pos, iss.A.Kind, iss.A.Site, iss.A.Spawn)
 		fmt.Printf("  B: %s (%s, site#%d, spawned@%s)\n", iss.B.Pos, iss.B.Kind, iss.B.Site, iss.B.Spawn)
 	}
-	fmt.Printf("== %d issue(s); sites=%d accesses=%d shared_locs=%d (wg_ops=%d chan_ops=%d 未建模, M2)\n",
-		len(res.Issues), res.Stats["goroutine_sites"], res.Stats["accesses"],
-		res.Stats["shared_locs"], res.Stats["wg_ops_seen"], res.Stats["chan_ops_seen"])
+	fmt.Printf("== %d issue(s); sites=%d accesses=%d shared_locs=%d",
+		len(res.Issues), res.Stats["goroutine_sites"], res.Stats["accesses"], res.Stats["shared_locs"])
+	fmt.Printf(" sync_events=%d hb_nodes=%d skipped_pkgs=%d\n",
+		res.Stats["sync_events"], res.Stats["hb_nodes"], res.Stats["skipped_pkgs"])
 	if len(res.Issues) > 0 {
 		os.Exit(1)
 	}

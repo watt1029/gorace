@@ -1,0 +1,10 @@
+# 构建产物
+/gorace
+/gorace.exe
+*.exe
+*.test
+*.out
+
+# 评测临时输出
+/eval/*.tmp
+/tmp/

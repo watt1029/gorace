@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "errgroup.Wait 建立隐式完成 HB（DC-1 的必要配对）"
+}

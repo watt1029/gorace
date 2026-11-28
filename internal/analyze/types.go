@@ -15,7 +15,8 @@ type Root struct {
 	ID    string // 全局唯一：源码位置或全限定名
 	Typ   types.Type
 	Base  ssa.Value
-	Local bool // 每次调用独立的副本/参数 cell：永不跨 goroutine 共享
+	Local bool         // 每次调用独立的副本/参数 cell：永不跨 goroutine 共享
+	Sites map[int]bool // 该对象实际可到达的站点（创建点 + 被 spawn 实参带入）；nil 表示不限
 }
 
 // Loc = 根 + 字段路径。字段路径 ".0.1" 表示字段链，".*" 表示 slice/map 元素折叠，
@@ -52,12 +53,16 @@ type Access struct {
 	Must  LockSet // P4a 填充：访问点必然持有的锁（含 ctxMust）
 }
 
-// Site 抽象 goroutine：每个 go 语句一个站点，循环内多次启动合并。
+// Site 抽象 goroutine：每个 go 语句（或等价的库中介 spawn）一个站点，
+// 循环内多次启动会额外产生一个克隆站点（M2 循环展开 k=2）。
 type Site struct {
-	ID    int
-	Go    *ssa.Go
-	Entry *ssa.Function
-	Pos   token.Position
+	ID      int
+	Go      *ssa.Go         // 原生 go 语句；库中介 spawn 时为 nil
+	Call    ssa.Instruction // 库中介 spawn 的调用指令（如 errgroup.Go）
+	Entry   *ssa.Function
+	Pos     token.Position
+	CloneOf int    // 克隆站点指向原始站点 ID，0 表示非克隆
+	Group   string // 库中介 spawn 的协调对象 Loc.Key()（errgroup.Group），用于隐式完成边
 }
 
 type LockMode int
@@ -80,19 +85,19 @@ func (s LockSet) clone() LockSet {
 
 // Issue 一条竞态报告（每个内存位置至多一条）。
 type Issue struct {
-	LocKey     string `json:"loc"`
-	LocDesc    string `json:"loc_desc"`
-	Confidence string `json:"confidence"` // high | medium
-	Reason     string `json:"reason"`
+	LocKey     string    `json:"loc"`
+	LocDesc    string    `json:"loc_desc"`
+	Confidence string    `json:"confidence"` // high | medium
+	Reason     string    `json:"reason"`
 	A          AccessRef `json:"a"`
 	B          AccessRef `json:"b"`
 }
 
 type AccessRef struct {
-	Pos    string `json:"pos"`
-	Kind   string `json:"kind"`
-	Site   int    `json:"site"`
-	Spawn  string `json:"spawn"` // goroutine 创建位置（main 站点为 "-"）
+	Pos   string `json:"pos"`
+	Kind  string `json:"kind"`
+	Site  int    `json:"site"`
+	Spawn string `json:"spawn"` // goroutine 创建位置（main 站点为 "-"）
 }
 
 type Config struct {

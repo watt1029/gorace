@@ -21,9 +21,29 @@ func closureEscapes(mc *ssa.MakeClosure) bool {
 	return false
 }
 
+// errgroupGoCallee 识别库中介 spawn（DC-1）：errgroup.Group.Go(f) 等价于 go f()，
+// 但 SSA 里是一次普通方法调用，不由 *ssa.Go 表达，因此 M1 完全漏掉。
+// 返回回调入口与协调对象（Group 的接收者），后者用于 Group.Wait 的隐式完成边。
+func errgroupGoCallee(c *ssa.CallCommon) (*ssa.Function, ssa.Value) {
+	if c.IsInvoke() || len(c.Args) < 2 {
+		return nil, nil
+	}
+	f := c.StaticCallee()
+	if f == nil {
+		return nil, nil
+	}
+	if qualifiedName(f) != "golang.org/x/sync/errgroup.Group.Go" {
+		return nil, nil // 扩展点：ants.Pool.Submit / conc.WaitGroup.Go 同构，可在此追加
+	}
+	return closureEntry(c.Args[1]), c.Args[0]
+}
+
 // buildSites 提取 goroutine 站点并沿静态调用边 + 闭包创建边传播，
-// 得到每个函数可能运行在哪些站点上（M1 的 MHP 基础：不同站点视为可能并行）。
-func buildSites(fset *token.FileSet, funcs map[*ssa.Function]bool) ([]*Site, map[*ssa.Function][]int) {
+// 得到每个函数可能运行在哪些站点上（MHP 基础）。
+//
+// M2 增加：① 库中介 spawn（errgroup.Go）；② 循环展开 k=2，为循环内的
+// spawn 额外生成一个克隆站点，使"同一站点不同迭代实例"的竞争可被判定。
+func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool) ([]*Site, map[*ssa.Function][]int) {
 	sites := []*Site{{ID: 0, Pos: token.Position{Filename: "-", Line: 0}}} // main 站点
 	adj := map[*ssa.Function][]*ssa.Function{}
 	entrySites := map[*ssa.Function][]int{}
@@ -32,6 +52,13 @@ func buildSites(fset *token.FileSet, funcs map[*ssa.Function]bool) ([]*Site, map
 		if from != nil && to != nil {
 			adj[from] = append(adj[from], to)
 		}
+	}
+
+	newSite := func(goInstr *ssa.Go, callInstr ssa.Instruction, entry *ssa.Function, pos token.Position, group string) int {
+		s := &Site{ID: len(sites), Go: goInstr, Call: callInstr, Entry: entry, Pos: pos, Group: group}
+		sites = append(sites, s)
+		entrySites[entry] = append(entrySites[entry], s.ID)
+		return s.ID
 	}
 
 	for fn := range funcs {
@@ -45,6 +72,14 @@ func buildSites(fset *token.FileSet, funcs map[*ssa.Function]bool) ([]*Site, map
 				case *ssa.Call:
 					if !v.Call.IsInvoke() {
 						addEdge(fn, v.Call.StaticCallee())
+					}
+					if entry, recv := errgroupGoCallee(&v.Call); entry != nil {
+						grp := ""
+						for _, l := range res.resolve(recv) {
+							grp = chanKey(l.Key())
+							break
+						}
+						newSite(nil, v, entry, fset.Position(v.Pos()), grp)
 					}
 				case *ssa.Defer:
 					if !v.Call.IsInvoke() {
@@ -69,11 +104,9 @@ func buildSites(fset *token.FileSet, funcs map[*ssa.Function]bool) ([]*Site, map
 						}
 					}
 					if entry == nil {
-						continue // 库中介/动态 spawn：M1 盲区（DC-1 在 M2 补）
+						continue // 动态 spawn 仍为盲区（DC-2）
 					}
-					s := &Site{ID: len(sites), Go: v, Entry: entry, Pos: fset.Position(v.Pos())}
-					sites = append(sites, s)
-					entrySites[entry] = append(entrySites[entry], s.ID)
+					newSite(v, nil, entry, fset.Position(v.Pos()), "")
 				}
 			}
 		}
@@ -117,5 +150,32 @@ func buildSites(fset *token.FileSet, funcs map[*ssa.Function]bool) ([]*Site, map
 			out[fn] = append(out[fn], s)
 		}
 	}
+
+	// M2 循环展开 k=2：循环内 spawn 的站点再复制一份，模拟同一 go 语句在
+	// 多次迭代启动的多个实例（不同 goroutine，彼此无 HB）。
+	orig := len(sites)
+	for i := 0; i < orig; i++ {
+		s := sites[i]
+		var spawnBlk *ssa.BasicBlock
+		if s.Go != nil {
+			spawnBlk = s.Go.Block()
+		} else if s.Call != nil {
+			spawnBlk = s.Call.Block()
+		}
+		if s.ID == 0 || spawnBlk == nil || !inLoop(spawnBlk) {
+			continue
+		}
+		cl := &Site{ID: len(sites), Go: s.Go, Call: s.Call, Entry: s.Entry, Pos: s.Pos, CloneOf: s.ID, Group: s.Group}
+		sites = append(sites, cl)
+		for fn, ss := range out {
+			for _, x := range ss {
+				if x == s.ID {
+					out[fn] = append(out[fn], cl.ID)
+					break
+				}
+			}
+		}
+	}
+
 	return sites, out
 }

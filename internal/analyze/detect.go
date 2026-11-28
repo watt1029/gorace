@@ -6,10 +6,11 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// P5 朴素判定（M1）：
-// 同一 Loc 的访问对，至少一写、站点可并行（M1：不同站点即视为可能并行）、
-// 无有效共同锁保护 → 报告。每个 Loc 至多一条（RacerD 策略）。
-func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config) []Issue {
+// P5 判定：
+// 同一 Loc 的访问对，至少一写、站点可并行（不同站点视为可能并行）、
+// 无有效共同锁保护、且不被 happens-before 覆盖 → 报告。
+// 每个 Loc 至多一条（RacerD 策略）。
+func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config, hb *hbGraph) []Issue {
 	byLoc := map[string][]*Access{}
 	for _, a := range accesses {
 		byLoc[a.Loc.Key()] = append(byLoc[a.Loc.Key()], a)
@@ -26,11 +27,10 @@ func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config) []Issu
 				}
 				sa, sb, parallel := distinctSites(a.Sites, b.Sites)
 				if !parallel {
-					continue // M1：同站点迭代间竞争不判（M2 循环展开）
+					continue // 同站点且无克隆 → 只能靠循环展开盲区，暂不判
 				}
-				// spawn HB-lite（Go 内存模型：go 语句前的父上下文操作 HB 子 goroutine 开始）：
-				// 仅处理"初始化先于 spawn"的直线代码模式，循环内不适用。
-				if orderedBeforeSpawn(a, sb, sites) || orderedBeforeSpawn(b, sa, sites) {
+				// 所有站点组合都被 HB 覆盖才排除；任一组合无 HB 关系即保留候选
+				if hbCovers(a, b, hb) {
 					continue
 				}
 				if protected(a.Must, b.Must, a.Kind == Write || b.Kind == Write) {
@@ -94,40 +94,6 @@ func inLoop(b *ssa.BasicBlock) bool {
 					return true
 				}
 			}
-		}
-	}
-	return false
-}
-
-// orderedBeforeSpawn 证明访问 a 必然先于 childSite 的 spawn 发生（M1 的 sound HB 子集）。
-func orderedBeforeSpawn(a *Access, childSite int, sites []*Site) bool {
-	if childSite <= 0 || childSite >= len(sites) || containsSite(a.Sites, childSite) {
-		return false // a 也可能运行在子站点内，不能按父上下文排序
-	}
-	goInstr := sites[childSite].Go
-	if goInstr == nil || a.Fn != goInstr.Parent() {
-		return false
-	}
-	ab, sb := a.Instr.Block(), goInstr.Block()
-	ab.Parent().DomPreorder()
-	if inLoop(ab) {
-		return false // 循环内的"之前"不可靠
-	}
-	if ab == sb {
-		ai, si := -1, -1
-		for i, in := range ab.Instrs {
-			if in == a.Instr {
-				ai = i
-			}
-			if in == goInstr {
-				si = i
-			}
-		}
-		return ai >= 0 && si >= 0 && ai < si
-	}
-	for b := sb; b != nil; b = b.Idom() {
-		if b == ab {
-			return true // ab 支配 spawn 块且不在循环中
 		}
 	}
 	return false
