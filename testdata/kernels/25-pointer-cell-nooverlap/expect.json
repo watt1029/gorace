@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "读指针单元 vs 写被指物字段是不同内存，不应误配（kubernetes#6632 类）"
+}

@@ -3,6 +3,7 @@ package analyze
 import (
 	"fmt"
 	"go/types"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
@@ -42,11 +43,29 @@ func Run(dir string, cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("all %d packages failed to load: %v", len(pkgs), errs[:min(3, len(errs))])
 	}
 
-	prog, _ := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics|ssa.NaiveForm)
+	// Tests:true 会为同一导入路径同时返回普通变体与测试变体（pkg [pkg.test]），
+	// 二者 PkgPath 相同但 *types.Package 不同。若都送入 SSA，每个函数会生成两份
+	// 站点/访问，跨变体配出大量假竞态（真实仓库上这是最大的一类结构性误报）。
+	// 按 PkgPath 去重：优先无编译错误、优先测试变体（含 _test.go，覆盖更全）。
+	byPath := map[string]*packages.Package{}
+	for _, p := range pkgs {
+		if p.Types == nil {
+			continue
+		}
+		if cur, ok := byPath[p.PkgPath]; !ok || betterVariant(p, cur, badPkg) {
+			byPath[p.PkgPath] = p
+		}
+	}
+	initial := make([]*packages.Package, 0, len(byPath))
+	for _, p := range byPath {
+		initial = append(initial, p)
+	}
+
+	prog, _ := ssautil.AllPackages(initial, ssa.InstantiateGenerics|ssa.NaiveForm)
 	prog.Build()
 	// 只分析目标包：标准库/依赖的 SSA 仅用于类型解析，其内部并发不产生报告
 	target := map[*types.Package]bool{}
-	for _, p := range pkgs {
+	for _, p := range initial {
 		if p.Types != nil && !badPkg[p.Types] {
 			target[p.Types] = true
 		}
@@ -109,4 +128,19 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// betterVariant 在同一 PkgPath 的多个加载变体中择优：
+// 无编译错误 > 测试变体（含 _test.go）> 编译文件更多。
+func betterVariant(p, cur *packages.Package, badPkg map[*types.Package]bool) bool {
+	pGood, curGood := !badPkg[p.Types], !badPkg[cur.Types]
+	if pGood != curGood {
+		return pGood
+	}
+	pTest := strings.Contains(p.ID, ".test]")
+	curTest := strings.Contains(cur.ID, ".test]")
+	if pTest != curTest {
+		return pTest
+	}
+	return len(p.CompiledGoFiles) > len(cur.CompiledGoFiles)
 }

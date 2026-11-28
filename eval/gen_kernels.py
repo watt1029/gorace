@@ -501,4 +501,94 @@ for name, (races, note, code) in EG.items():
         {"races": races, "known_fp": False, "known_fn": False, "note": note},
         ensure_ascii=False, indent=2) + "\n")
 
-print(f"generated {len(K) + len(EG)} kernels at {ROOT}")
+# --- M3 新增：init-only 全局只读 / 运行期全局写 / 字段投影 / 指针单元不重叠 ---
+M3 = {}
+
+M3["22-init-global-readonly"] = (0, "包级 map 仅初始化后只读，子 goroutine 读不构成竞态（init-only 抑制）", '''
+package main
+
+var cfg = map[string]int{"a": 1, "b": 2}
+
+func main() {
+	done := make(chan struct{})
+	go func() {
+		_ = cfg["a"]
+		done <- struct{}{}
+	}()
+	<-done
+}
+''')
+
+M3["23-global-runtime-write"] = (1, "全局变量在运行期被一个 goroutine 写、另一个读，无同步（非 init-only，应报）", '''
+package main
+
+var counter int
+
+func main() {
+	done := make(chan struct{})
+	go func() {
+		counter = 1
+		done <- struct{}{}
+	}()
+	go func() {
+		_ = counter
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
+''')
+
+M3["24-field-projection"] = (1, "值结构体整体写 vs 字段读跨 goroutine（M3 字段投影匹配）", '''
+package main
+
+type S struct{ A int }
+
+var s S
+
+func main() {
+	done := make(chan struct{})
+	go func() {
+		s = S{A: 1}
+		done <- struct{}{}
+	}()
+	go func() {
+		_ = s.A
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
+''')
+
+M3["25-pointer-cell-nooverlap"] = (0, "读指针单元 vs 写被指物字段是不同内存，不应误配（kubernetes#6632 类）", '''
+package main
+
+type T struct{ X int }
+
+func main() {
+	t := &T{}
+	done := make(chan struct{})
+	go func() {
+		_ = t
+		done <- struct{}{}
+	}()
+	go func() {
+		t.X = 1
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
+''')
+
+for name, (races, note, code) in M3.items():
+    d = ROOT / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "go.mod").write_text("module kernel\n\ngo 1.23\n")
+    (d / "main.go").write_text(code.lstrip() + "\n")
+    (d / "expect.json").write_text(json.dumps(
+        {"races": races, "known_fp": False, "known_fn": False, "note": note},
+        ensure_ascii=False, indent=2) + "\n")
+
+print(f"generated {len(K) + len(EG) + len(M3)} kernels at {ROOT}")
