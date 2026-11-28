@@ -1,0 +1,98 @@
+package analyze
+
+import (
+	"fmt"
+	"go/types"
+
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
+)
+
+// Run 执行 M1 流水线，dir 为目标 Go 模块/包目录。
+func Run(dir string, cfg Config) (*Result, error) {
+	pcfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
+			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports |
+			packages.NeedDeps | packages.NeedModule,
+		Dir:   dir,
+		Tests: true,
+	}
+	pkgs, err := packages.Load(pcfg, "./...")
+	if err != nil {
+		return nil, fmt.Errorf("load: %w", err)
+	}
+	var errs []string
+	packages.Visit(pkgs, nil, func(p *packages.Package) {
+		for _, e := range p.Errors {
+			errs = append(errs, e.Error())
+		}
+	})
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("no packages found in %s", dir)
+	}
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("package errors: %v", errs[:min(3, len(errs))])
+	}
+
+	prog, _ := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics|ssa.NaiveForm)
+	prog.Build()
+	// 只分析目标包：标准库/依赖的 SSA 仅用于类型解析，其内部并发不产生报告
+	target := map[*types.Package]bool{}
+	for _, p := range pkgs {
+		target[p.Types] = true
+	}
+	funcs := map[*ssa.Function]bool{}
+	for fn := range ssautil.AllFunctions(prog) {
+		if fn.Pkg != nil && target[fn.Pkg.Pkg] {
+			funcs[fn] = true
+		}
+	}
+
+	res := newResolver(prog.Fset, funcs)
+	sites, funcSites := buildSites(prog.Fset, funcs)
+	idx := buildSyncIndex(res, funcs)
+	accesses := extractAccesses(prog.Fset, funcs, funcSites, res)
+	lr := computeLocksets(funcs, idx, sites)
+
+	// 填充访问点有效锁集 = 函数内 must ∪ ctxMust
+	for _, a := range accesses {
+		m := lr.mustAt[a.Instr]
+		eff := LockSet{}
+		for k, v := range m {
+			eff[k] = v
+		}
+		for k, v := range lr.ctxMust[a.Fn] {
+			eff[k] = v
+		}
+		a.Must = eff
+	}
+
+	issues := detect(accesses, sites, res, cfg)
+
+	stats := map[string]int{
+		"functions":      len(funcs),
+		"goroutine_sites": len(sites) - 1,
+		"accesses":       len(accesses),
+		"shared_locs":    countLocs(accesses),
+		"wg_ops_seen":    idx.wgOps,
+		"chan_ops_seen":  idx.chanOps,
+		"issues":         len(issues),
+	}
+	return &Result{Issues: issues, Stats: stats}, nil
+}
+
+func countLocs(as []*Access) int {
+	seen := map[string]bool{}
+	for _, a := range as {
+		seen[a.Loc.Key()] = true
+	}
+	return len(seen)
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

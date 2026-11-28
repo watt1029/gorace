@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": true,
+  "note": "同站点循环实例间竞争(M1 不展开→已知FN)"
+}

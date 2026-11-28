@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "字段敏感:不同字段不竞争"
+}

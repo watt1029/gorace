@@ -1,0 +1,227 @@
+{
+  "fn": 1,
+  "fp": 2,
+  "known_fn": 1,
+  "known_fp": 2,
+  "precision": 77.77777777777779,
+  "recall": 87.5,
+  "rows": [
+    {
+      "Name": "01-global-counter",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "无保护全局计数"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "02-err-capture",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "惯用 err 变量闭包捕获"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "03-param-struct-field",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "指针参数结构体字段"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "04-rlock-write",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "RLock 临界区内写"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "05-partial-lock",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "一方持锁一方裸访问"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "06-different-locks",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "两把不同锁无共同保护"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "07-map-concurrent",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "并发写非线程安全 map"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "08-mutex-protected",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "同一 Mutex 保护"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "09-rwlock-readread",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "读-读共享锁合法"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "10-thread-local",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "线程本地变量不共享"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "11-value-copy",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "值传递副本不共享"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "12-lock-helper",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "锁与访问同在辅助函数内"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "13-caller-lock-callee-access",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "调用方持锁被调方访问(ctxMust)"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "14-wg-sync",
+      "Expect": {
+        "races": 0,
+        "known_fp": true,
+        "known_fn": false,
+        "note": "WaitGroup 建立 HB(M1 未建模→已知FP)"
+      },
+      "Issues": 1,
+      "Verdict": "FP(已知,M2)",
+      "Note": ""
+    },
+    {
+      "Name": "15-chan-sync",
+      "Expect": {
+        "races": 0,
+        "known_fp": true,
+        "known_fn": false,
+        "note": "channel 建立 HB(M1 未建模→已知FP)"
+      },
+      "Issues": 1,
+      "Verdict": "FP(已知,M2)",
+      "Note": ""
+    },
+    {
+      "Name": "16-loop-intra-site",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": true,
+        "note": "同站点循环实例间竞争(M1 不展开→已知FN)"
+      },
+      "Issues": 0,
+      "Verdict": "FN(已知,M2)",
+      "Note": ""
+    },
+    {
+      "Name": "17-ignore-comment",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "gorace:ignore 抑制生效"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "18-different-fields",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "字段敏感:不同字段不竞争"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    }
+  ],
+  "tp": 7
+}
