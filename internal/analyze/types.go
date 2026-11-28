@@ -52,12 +52,16 @@ type Access struct {
 	Must  LockSet // P4a 填充：访问点必然持有的锁（含 ctxMust）
 }
 
-// Site 抽象 goroutine：每个 go 语句一个站点，循环内多次启动合并。
+// Site 抽象 goroutine：每个 go 语句（或等价的库中介 spawn）一个站点，
+// 循环内多次启动会额外产生一个克隆站点（M2 循环展开 k=2）。
 type Site struct {
-	ID    int
-	Go    *ssa.Go
-	Entry *ssa.Function
-	Pos   token.Position
+	ID      int
+	Go      *ssa.Go         // 原生 go 语句；库中介 spawn 时为 nil
+	Call    ssa.Instruction // 库中介 spawn 的调用指令（如 errgroup.Go）
+	Entry   *ssa.Function
+	Pos     token.Position
+	CloneOf int    // 克隆站点指向原始站点 ID，0 表示非克隆
+	Group   string // 库中介 spawn 的协调对象 Loc.Key()（errgroup.Group），用于隐式完成边
 }
 
 type LockMode int

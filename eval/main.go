@@ -29,7 +29,7 @@ type row struct {
 }
 
 func main() {
-	root := "../testdata/kernels"
+	root := "testdata/kernels"
 	if len(os.Args) > 1 {
 		root = os.Args[1]
 	}

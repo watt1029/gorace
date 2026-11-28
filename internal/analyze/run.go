@@ -50,8 +50,8 @@ func Run(dir string, cfg Config) (*Result, error) {
 	}
 
 	res := newResolver(prog.Fset, funcs)
-	sites, funcSites := buildSites(prog.Fset, funcs)
-	idx := buildSyncIndex(res, funcs)
+	sites, funcSites := buildSites(prog.Fset, res, funcs)
+	idx := buildSyncIndex(prog.Fset, res, funcs)
 	accesses := extractAccesses(prog.Fset, funcs, funcSites, res)
 	lr := computeLocksets(funcs, idx, sites)
 
@@ -68,16 +68,19 @@ func Run(dir string, cfg Config) (*Result, error) {
 		a.Must = eff
 	}
 
-	issues := detect(accesses, sites, res, cfg)
+	hb := buildHB(accesses, idx.events, funcSites, sites)
+	issues := detect(accesses, sites, res, cfg, hb)
 
 	stats := map[string]int{
-		"functions":      len(funcs),
+		"functions":       len(funcs),
 		"goroutine_sites": len(sites) - 1,
-		"accesses":       len(accesses),
-		"shared_locs":    countLocs(accesses),
-		"wg_ops_seen":    idx.wgOps,
-		"chan_ops_seen":  idx.chanOps,
-		"issues":         len(issues),
+		"accesses":        len(accesses),
+		"shared_locs":     countLocs(accesses),
+		"wg_ops_seen":     idx.wgOps,
+		"chan_ops_seen":   idx.chanOps,
+		"sync_events":     len(idx.events),
+		"hb_nodes":        hb.size(),
+		"issues":          len(issues),
 	}
 	return &Result{Issues: issues, Stats: stats}, nil
 }

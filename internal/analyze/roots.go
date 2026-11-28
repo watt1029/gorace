@@ -122,6 +122,12 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 	switch x := v.(type) {
 	case *ssa.Alloc:
 		rt := r.root(r.posID(x), x.Type(), x)
+		// 非堆分配：生命周期限于当前栈帧，其他 goroutine 不可能触及
+		// （指针一旦逃逸，Go 必然把它分配在堆上，即 Heap=true）。
+		// 这条规则消掉了"闭包返回值 spill cell / 局部收入变量"的结构性误报。
+		if !x.Heap {
+			rt.Local = true
+		}
 		// 形参 spill cell：槽位本身每次调用独立（Local）。
 		// 指针形参的指向物共享性在 UnOp 加载处透明转发到实参绑定链。
 		if p, ok := r.paramCell(x); ok {

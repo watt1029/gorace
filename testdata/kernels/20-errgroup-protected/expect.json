@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "errgroup 场景下互斥锁仍有效（DC-1 不引入误报）"
+}

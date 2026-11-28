@@ -1,6 +1,6 @@
 {
   "races": 0,
-  "known_fp": true,
+  "known_fp": false,
   "known_fn": false,
-  "note": "WaitGroup 建立 HB(M1 未建模→已知FP)"
+  "note": "WaitGroup 建立 HB（M2 已建模）"
 }

@@ -1,0 +1,410 @@
+package analyze
+
+import (
+	"fmt"
+	"strings"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+// M2 P4b：happens-before 图。
+//
+// 节点 = (站点, 指令)，站点 = goroutine 抽象上下文。边只表达 Go 内存模型
+// 能保证的偏序，宁可少连边（少连边 → 多报，不是漏报；但会多报，所以连边要保守而充分）。
+//
+// 支持的边：
+//  1. 站内程序序：同块指令序 + 跨块支配关系（支配 = 所有路径上都先执行，天然 sound）
+//  2. 站内跨函数：call 点前后的传递（仅当该 callee 在该站点只有一个调用点，避免假 HB）
+//  3. spawn：go 语句之前的父上下文 → 子站点入口（Go 内存模型保证）
+//  4. WaitGroup：Done → 同对象 Wait（Wait 返回后可见 Done 之前的写）
+//  5. channel：唯一 send→唯一 recv；close→所有 recv（多方通信不建边，避免假 HB）
+//  6. Once：Do 回调体内 → Do 返回之后
+//
+// 未支持（M3+）：context cancel→Done、锁的 unlock→lock（由 lockset 承担）、
+// 条件变量、原子操作、select 多路、库中介通信。
+
+const maxHBNodes = 30000
+
+type hbGraph struct {
+	adj  map[string]map[string]struct{}
+	memo map[[2]string]bool
+}
+
+func newHBGraph() *hbGraph {
+	return &hbGraph{adj: map[string]map[string]struct{}{}, memo: map[[2]string]bool{}}
+}
+
+func (g *hbGraph) register(n string) {
+	if g.adj[n] == nil {
+		g.adj[n] = map[string]struct{}{}
+	}
+}
+
+func (g *hbGraph) size() int { return len(g.adj) }
+
+func (g *hbGraph) addEdge(a, b string) {
+	if a == "" || b == "" || a == b {
+		return
+	}
+	g.register(a)
+	g.register(b)
+	if _, ok := g.adj[a][b]; ok {
+		return
+	}
+	g.adj[a][b] = struct{}{}
+	g.memo = map[[2]string]bool{} // 加边后缓存失效
+}
+
+// reaches 判断 b 是否在 a 之后（a →* b）。
+func (g *hbGraph) reaches(a, b string) bool {
+	if a == b {
+		return false
+	}
+	key := [2]string{a, b}
+	if v, ok := g.memo[key]; ok {
+		return v
+	}
+	seen := map[string]bool{a: true}
+	q := []string{a}
+	found := false
+	for len(q) > 0 {
+		n := q[0]
+		q = q[1:]
+		if n == b {
+			found = true
+			break
+		}
+		for m := range g.adj[n] {
+			if !seen[m] {
+				seen[m] = true
+				q = append(q, m)
+			}
+		}
+	}
+	g.memo[key] = found
+	return found
+}
+
+func nodeKey(site int, in ssa.Instruction) string {
+	return fmt.Sprintf("%d|%p", site, in)
+}
+
+func entryKey(site int) string { return fmt.Sprintf("%d|ENTRY", site) }
+
+// siteNodes 返回该站点当前全部节点（快照，避免在边迭代期间修改 map）。
+func (g *hbGraph) siteNodes(site int) []string {
+	prefix := fmt.Sprintf("%d|", site)
+	var out []string
+	for n := range g.adj {
+		if strings.HasPrefix(n, prefix) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// instrBefore 判断 x 必然在 y 之前执行（同块序号 或 块支配）。
+func instrBefore(x, y ssa.Instruction, order map[ssa.Instruction]int) bool {
+	if x == nil || y == nil || x.Block() == nil || y.Block() == nil {
+		return false
+	}
+	if x.Block() == y.Block() {
+		ix, ok1 := order[x]
+		iy, ok2 := order[y]
+		return ok1 && ok2 && ix < iy
+	}
+	for b := y.Block(); b != nil; b = b.Idom() {
+		if b == x.Block() {
+			return true
+		}
+	}
+	return false
+}
+
+func closureEntry(v ssa.Value) *ssa.Function {
+	for i := 0; i < 4 && v != nil; i++ {
+		switch t := v.(type) {
+		case *ssa.MakeClosure:
+			if f, ok := t.Fn.(*ssa.Function); ok {
+				return f
+			}
+			return nil
+		case *ssa.Function:
+			return t
+		case *ssa.MakeInterface:
+			v = t.X
+		case *ssa.ChangeType:
+			v = t.X
+		case *ssa.Convert:
+			v = t.X
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site) *hbGraph {
+	g := newHBGraph()
+	siteFn := map[int]map[*ssa.Function][]ssa.Instruction{}
+
+	add := func(s int, fn *ssa.Function, in ssa.Instruction) {
+		if siteFn[s] == nil {
+			siteFn[s] = map[*ssa.Function][]ssa.Instruction{}
+		}
+		for _, x := range siteFn[s][fn] {
+			if x == in {
+				g.register(nodeKey(s, in))
+				return
+			}
+		}
+		siteFn[s][fn] = append(siteFn[s][fn], in)
+		g.register(nodeKey(s, in))
+	}
+	for _, a := range accesses {
+		for _, s := range a.Sites {
+			add(s, a.Fn, a.Instr)
+		}
+	}
+	for _, e := range events {
+		for _, s := range funcSites[e.Fn] {
+			add(s, e.Fn, e.Instr)
+		}
+	}
+
+	// 指令序号表（同块先后判定）
+	order := map[ssa.Instruction]int{}
+	for fn := range collectFuncs(siteFn) {
+		for _, b := range fn.Blocks {
+			for i, in := range b.Instrs {
+				order[in] = i
+			}
+		}
+	}
+
+	// 1. 站内程序序（同函数内）
+	for s, fns := range siteFn {
+		for _, ins := range fns {
+			for i := 0; i < len(ins); i++ {
+				for j := 0; j < len(ins); j++ {
+					if i == j {
+						continue
+					}
+					if instrBefore(ins[i], ins[j], order) {
+						g.addEdge(nodeKey(s, ins[i]), nodeKey(s, ins[j]))
+					}
+				}
+			}
+		}
+	}
+
+	// 2. 站内跨函数调用边（callee 在该站点仅一个调用点时；否则可能假 HB）
+	if g.size() <= maxHBNodes {
+		type callSite struct {
+			site int
+			in   ssa.Instruction
+		}
+		byCallee := map[*ssa.Function][]callSite{}
+		for s, fns := range siteFn {
+			for fn := range fns {
+				for _, b := range fn.Blocks {
+					for _, in := range b.Instrs {
+						c, ok := in.(*ssa.Call)
+						if !ok || c.Call.IsInvoke() {
+							continue
+						}
+						if callee := c.Call.StaticCallee(); callee != nil {
+							byCallee[callee] = append(byCallee[callee], callSite{s, in})
+						}
+					}
+				}
+			}
+		}
+		for callee, recs := range byCallee {
+			perSite := map[int][]ssa.Instruction{}
+			for _, r := range recs {
+				perSite[r.site] = append(perSite[r.site], r.in)
+			}
+			for s, cs := range perSite {
+				if len(cs) != 1 {
+					continue
+				}
+				c := cs[0]
+				caller := c.Block().Parent()
+				callerIns := siteFn[s][caller]
+				calleeIns := siteFn[s][callee]
+				for _, x := range callerIns {
+					if instrBefore(x, c, order) {
+						for _, y := range calleeIns {
+							g.addEdge(nodeKey(s, x), nodeKey(s, y))
+						}
+					}
+				}
+				for _, y := range calleeIns {
+					for _, z := range callerIns {
+						if instrBefore(c, z, order) {
+							g.addEdge(nodeKey(s, y), nodeKey(s, z))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. spawn 边
+	for _, s := range sites {
+		var spawnInstr ssa.Instruction
+		if s.Go != nil {
+			spawnInstr = s.Go
+		} else if s.Call != nil {
+			spawnInstr = s.Call
+		}
+		if s.ID == 0 || spawnInstr == nil {
+			continue
+		}
+		g.register(entryKey(s.ID))
+		for _, n := range g.siteNodes(s.ID) {
+			if n != entryKey(s.ID) {
+				g.addEdge(entryKey(s.ID), n)
+			}
+		}
+		fn := spawnInstr.Block().Parent()
+		parents := funcSites[fn]
+		if len(parents) == 0 {
+			parents = []int{0}
+		}
+		for _, p := range parents {
+			for _, x := range siteFn[p][fn] {
+				if instrBefore(x, spawnInstr, order) {
+					g.addEdge(nodeKey(p, x), entryKey(s.ID))
+				}
+			}
+		}
+	}
+
+	// 4. WaitGroup / channel / Once
+	dones := map[string][]*SyncEvent{}
+	waits := map[string][]*SyncEvent{}
+	sends := map[string][]*SyncEvent{}
+	recvs := map[string][]*SyncEvent{}
+	closes := map[string][]*SyncEvent{}
+	var onceDos []*SyncEvent
+	for _, e := range events {
+		switch e.Kind {
+		case EvWGDone:
+			dones[e.Obj] = append(dones[e.Obj], e)
+		case EvWGWait:
+			waits[e.Obj] = append(waits[e.Obj], e)
+		case EvSend:
+			sends[e.Obj] = append(sends[e.Obj], e)
+		case EvRecv:
+			recvs[e.Obj] = append(recvs[e.Obj], e)
+		case EvClose:
+			closes[e.Obj] = append(closes[e.Obj], e)
+		case EvOnceDo:
+			onceDos = append(onceDos, e)
+		}
+	}
+
+	for obj, ds := range dones {
+		for _, d := range ds {
+			for _, w := range waits[obj] {
+				for _, sd := range funcSites[d.Fn] {
+					for _, sw := range funcSites[w.Fn] {
+						g.addEdge(nodeKey(sd, d.Instr), nodeKey(sw, w.Instr))
+					}
+				}
+			}
+		}
+	}
+
+	// errgroup 隐式完成：Group.Wait 返回时该 group 内所有 goroutine 已结束，
+	// 因此这些站点内的每个事件都先于 Wait（Go 语义保证，非近似）。
+	// 这是 DC-1 的必要配对，否则 errgroup 场景会从"漏报"翻成"误报"。
+	for _, s := range sites {
+		if s.Group == "" {
+			continue
+		}
+		for _, w := range waits[s.Group] {
+			for _, sw := range funcSites[w.Fn] {
+				wkey := nodeKey(sw, w.Instr)
+				for _, n := range g.siteNodes(s.ID) {
+					if n != wkey {
+						g.addEdge(n, wkey)
+					}
+				}
+			}
+		}
+	}
+
+	for obj, ss := range sends {
+		if len(ss) != 1 || len(recvs[obj]) != 1 {
+			continue // 多方收发无法静态配对，不建边
+		}
+		for _, sd := range funcSites[ss[0].Fn] {
+			for _, sr := range funcSites[recvs[obj][0].Fn] {
+				g.addEdge(nodeKey(sd, ss[0].Instr), nodeKey(sr, recvs[obj][0].Instr))
+			}
+		}
+	}
+
+	for obj, cs := range closes {
+		if len(cs) != 1 {
+			continue
+		}
+		for _, r := range recvs[obj] {
+			for _, sc := range funcSites[cs[0].Fn] {
+				for _, sr := range funcSites[r.Fn] {
+					g.addEdge(nodeKey(sc, cs[0].Instr), nodeKey(sr, r.Instr))
+				}
+			}
+		}
+	}
+
+	for _, e := range onceDos {
+		entry := closureEntry(e.Target)
+		if entry == nil {
+			continue
+		}
+		for _, s := range funcSites[e.Fn] {
+			for _, y := range siteFn[s][entry] {
+				g.addEdge(nodeKey(s, y), nodeKey(s, e.Instr))
+			}
+		}
+	}
+
+	return g
+}
+
+// collectFuncs 汇总 siteFn 中出现的函数（建指令序号表用）。
+func collectFuncs(siteFn map[int]map[*ssa.Function][]ssa.Instruction) map[*ssa.Function]bool {
+	out := map[*ssa.Function]bool{}
+	for _, fns := range siteFn {
+		for fn := range fns {
+			out[fn] = true
+		}
+	}
+	return out
+}
+
+// hbCovers 判断访问对 a/b 的所有站点组合是否都被 happens-before 覆盖。
+// 只要存在一个"两站点无 HB 关系"的组合，就不能排除竞态。
+func hbCovers(a, b *Access, hb *hbGraph) bool {
+	if hb == nil {
+		return false
+	}
+	pairs := 0
+	for _, sa := range a.Sites {
+		for _, sb := range b.Sites {
+			if sa == sb {
+				continue
+			}
+			pairs++
+			xa, xb := nodeKey(sa, a.Instr), nodeKey(sb, b.Instr)
+			if !hb.reaches(xa, xb) && !hb.reaches(xb, xa) {
+				return false
+			}
+		}
+	}
+	return pairs > 0
+}
