@@ -257,7 +257,55 @@
       "Issues": 0,
       "Verdict": "TN",
       "Note": ""
+    },
+    {
+      "Name": "22-init-global-readonly",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "包级 map 仅初始化后只读，子 goroutine 读不构成竞态（init-only 抑制）"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "23-global-runtime-write",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "全局变量在运行期被一个 goroutine 写、另一个读，无同步（非 init-only，应报）"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "24-field-projection",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "值结构体整体写 vs 字段读跨 goroutine（M3 字段投影匹配）"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
+    },
+    {
+      "Name": "25-pointer-cell-nooverlap",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "读指针单元 vs 写被指物字段是不同内存，不应误配（kubernetes#6632 类）"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
     }
   ],
-  "tp": 9
+  "tp": 11
 }

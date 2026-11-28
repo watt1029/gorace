@@ -1,18 +1,17 @@
 # gorace
 
 Go 静态 data-race 检测器。设计基线：GRace（Internetware'25）流水线 + RacerD（Meta）低误报报告哲学。
-目标：**真实项目误报率 ≤ 35%（硬上限 50%）**。当前处于 **M2（happens-before + 循环展开 + 库中介 spawn）**。
+目标：**真实项目误报率 ≤ 35%（硬上限 50%）**。当前处于 **M3（包变体去重 + init-only 全局 + 字段投影）**。
 
-完整架构见 `../Go静态DataRace检测工具架构设计.md`；M2 实测见 [`eval/baseline-m2.md`](eval/baseline-m2.md)，M1 见 [`eval/baseline-m1.md`](eval/baseline-m1.md)。
+完整架构见 `../Go静态DataRace检测工具架构设计.md`；M3 实测见 [`eval/baseline-m3.md`](eval/baseline-m3.md)，M2 见 [`eval/baseline-m2.md`](eval/baseline-m2.md)，M1 见 [`eval/baseline-m1.md`](eval/baseline-m1.md)。
 
-## 现状（M2）
+## 现状（M3）
 
 | 数据集 | 结果 |
 |---|---|
-| 内核集 22 例 | precision 100% / recall 100%（无 known 豁免） |
-| GoBench GoKer nonblocking（6 例） | 报 2，与 M1 一致（1 条结构性误报归零） |
-| GoBench GoKer blocking（68 例） | 报 3，与 M1 一致（召回 4.4%） |
-| 真实仓库 gost（28.6K LOC） | **130 → 30 条**，约 9.5s，密度 1.05 条/千行 |
+| 内核集 25 例 | precision 100% / recall 100%（无 known 豁免） |
+| GoBench GoKer（103 例全量） | 与 M2 逐例一致；cockroach#35501 由漏报转检出 |
+| 真实仓库 gost（28.6K LOC） | **29 → 14 条**（−52%），已核对样本 FP 率约 14% |
 
 ## 构建与运行
 
@@ -35,7 +34,7 @@ go build ./...
 ## 评测
 
 ```bash
-python3 eval/gen_kernels.py   # 生成 21 个正反例内核（testdata/kernels，19-21 需 go mod tidy）
+python3 eval/gen_kernels.py   # 生成 25 个正反例内核（testdata/kernels，19-21 需 go mod tidy）
 go run ./eval testdata/kernels # 跑内核基线，输出 TP/FP/FN 与 precision/recall
 ```
 
@@ -43,52 +42,62 @@ go run ./eval testdata/kernels # 跑内核基线，输出 TP/FP/FN 与 precision
 
 ```bash
 ./gorace <gobench>/gobench/goker/nonblocking/etcd/4876
+# 全量回归（103 例），对比两个二进制：
+bash eval/goker_regress.sh <bin-A> <gobench-root> a.txt
+bash eval/goker_regress.sh <bin-B> <gobench-root> b.txt
+diff a.txt b.txt
 ```
 
-## 判定规则（M2）
+## 判定规则（M3）
 
-一个候选是同一共享位置的两次访问 (A, B)，需同时满足：
+一个候选是同一根对象上两次**字段路径重叠**的访问 (A, B)，需同时满足：
 
 1. 至少一次是写；
-2. 来自不同 goroutine 上下文（站点不同，含循环展开出的同站点兄弟实例）；
-3. 对象可达这两个站点（对象→站点归属，避免"类型相同即共享"的假共享）；
-4. 无共同锁保护：有效锁集（函数内 must ∪ 调用方 ctxMust）交集为空；
-5. 不被任何 happens-before 边覆盖：站点内程序序、仅单调用点的跨函数调用边、spawn 边、`WG Done→Wait`、channel 唯一 `send→recv`、`close→recv`、`Once` 体→`Do`、`init→main`、`errgroup` 完成边——要求所有站点组合均被覆盖才排除。
+2. 字段路径重叠：精确相等，或结构体字段前缀重叠（`".0"` ⊃ `".0.1"`）；值结构体的整体访问 `""` 与其字段重叠（指针/slice/map 根的整体访问不与字段重叠，避免指针单元 vs 被指物字段误配）；
+3. 来自不同 goroutine 上下文（站点不同，含循环展开出的同站点兄弟实例）；
+4. 对象可达这两个站点（对象→站点归属，避免"类型相同即共享"的假共享）；
+5. 无共同锁保护：有效锁集（函数内 must ∪ 调用方 ctxMust）交集为空；
+6. 不被任何 happens-before 边覆盖：站点内程序序、仅单调用点的跨函数调用边、spawn 边、`WG Done→Wait`、channel 唯一 `send→recv`、`close→recv`、`Once` 体→`Do`、`init→main`、`errgroup` 完成边——要求所有站点组合均被覆盖才排除。
+
+加载/全局层另有两条精度规则：
+- **包变体去重**：`Tests:true` 产生的 `pkg` 与 `pkg [pkg.test]` 按 `PkgPath` 去重（优先测试变体），避免同一函数两份 SSA 跨变体假共享。
+- **init-only 全局只读**：仅在 init/全局初始化器中写入的 `*ssa.Global`，运行期只读，跳过其候选。
 
 ## 代码结构
 
 ```
 cmd/gorace/            CLI（-json / -audit，位置参数为目标目录）
 internal/analyze/
-  run.go               加载（packages.Load + SSA，坏包跳过）、流水线装配、统计
+  run.go               加载（packages.Load + SSA，包变体去重、坏包跳过）、流水线装配、统计
   sites.go             goroutine 站点提取（go 语句、库中介 spawn、循环展开 k=2）
-  hb.go                happens-before 事件图（节点=(站点,指令)，边见判定规则第 5 条）
+  hb.go                happens-before 事件图（节点=(站点,指令)，边见判定规则第 6 条）
   sync.go              同步事件归一化（Send/Recv/Close/WGDone/WGWait/WGAdd/Once/Ctx）
   access.go            访问提取（读写、字段敏感 Loc、站点集合过滤）
   lockset.go           锁集（must 分析 + ctxMust 上下文传播）
   roots.go             对象根解析（Alloc/Global/Param/FreeVar/闭包绑定、varargs、非堆判定）
   root_sites.go        对象→站点归属（消除形参 union 造成的跨实例假共享）
-  detect.go            候选配对 + 锁集/HB 过滤 + gorace:ignore 抑制
-eval/                  评测 harness、内核生成器、m1/m2 基线报告
-testdata/kernels/      22 个标注内核，各为独立 go module
+  detect.go            按根分组 + 字段投影重叠 + init-only 全局抑制 + 锁集/HB 过滤 + gorace:ignore
+eval/                  评测 harness、内核生成器、GoKer 回归脚本、m1/m2/m3 基线报告
+testdata/kernels/      25 个标注内核，各为独立 go module
 ```
 
 依赖：`golang.org/x/tools` v0.28.0；内核 19–21 额外需要 `golang.org/x/sync` v0.10.0。
 
-## 已知限制（M2）
+## 已知限制（M3）
 
-- 循环内 spawn 前的父上下文访问仍保守配对（gost 约 5 条，M3 修）。
-- 缺字段敏感性：整体写与字段读不配对，漏掉 range 变量捕获类竞态（cockroach#35501 真实 race 未检出）。
+- 循环克隆的每调用局部量仍保守配对（`for { go f() }` 中 f 的局部对象，gost ln/t.1 约 2 条，M4 修）。
+- 字段投影仅对值结构体/数组生效；指针/slice/map 根的整体访问不做投影重叠（精度护栏，可能保守漏报）。
 - channel 只建唯一 `send→recv`；select 多路、多 sender 的偏序未细化（etcd#3077/#9446 漏报）。
 - context 取消只建粗粒度边；`sync.Pool`、`time.AfterFunc` 等间接启动未覆盖。
 - `t.Parallel()` 未建立 HB，并行子测试共享状态会被报。
+- init-only 抑制的极罕见边界：init 自身 spawn 的 goroutine 与后续 init 写并发。
 
-完整清单与归因见 `eval/baseline-m2.md` §7。
+完整清单与归因见 `eval/baseline-m3.md` §6。
 
 ## 路线图
 
-- M3：循环节点级展开、字段敏感性、多方 channel 偏序、SARIF 输出、gost 30 条人工标注
-- M4：跨包/接口上下文敏感化、增量分析、CI 集成
+- M4：循环克隆每调用新鲜度分析、多方 channel 偏序、gost 14 条逐条动态标注、SARIF 输出 + CI 集成
+- M5：跨包/接口上下文敏感化、增量分析
 
 ## 参考
 

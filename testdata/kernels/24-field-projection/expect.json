@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "值结构体整体写 vs 字段读跨 goroutine（M3 字段投影匹配）"
+}

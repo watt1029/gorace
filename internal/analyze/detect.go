@@ -2,6 +2,8 @@ package analyze
 
 import (
 	"fmt"
+	"go/types"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -9,20 +11,32 @@ import (
 // P5 判定：
 // 同一 Loc 的访问对，至少一写、站点可并行（不同站点视为可能并行）、
 // 无有效共同锁保护、且不被 happens-before 覆盖 → 报告。
-// 每个 Loc 至多一条（RacerD 策略）。
+// 每个根对象至多一条（RacerD 策略）。M3 起按根分组并做字段投影匹配：
+// 整体写（Field=""）与其字段访问（".0"…）视为同一内存的重叠访问。
 func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config, hb *hbGraph) []Issue {
-	byLoc := map[string][]*Access{}
+	byRoot := map[*Root][]*Access{}
 	for _, a := range accesses {
-		byLoc[a.Loc.Key()] = append(byLoc[a.Loc.Key()], a)
+		byRoot[a.Loc.Root] = append(byRoot[a.Loc.Root], a)
 	}
 
+	// 包级全局若只在 init（含全局变量初始化）中写入，运行期即只读：
+	// init 先于 main 单线程完成，之后所有 goroutine 的读都不构成竞态。
+	// 这是真实仓库里"var m = map{...} 初始化后只读"的高频安全模式。
+	initOnly := initOnlyGlobals(accesses)
+
 	var issues []Issue
-	for _, group := range byLoc {
+	for rt, group := range byRoot {
+		if initOnly[rt] {
+			continue
+		}
 		var best *Issue
 		for i := 0; i < len(group); i++ {
 			for j := i + 1; j < len(group); j++ {
 				a, b := group[i], group[j]
 				if a.Kind == Read && b.Kind == Read {
+					continue
+				}
+				if !fieldsOverlap(a.Loc.Root, a.Loc.Field, b.Loc.Field) {
 					continue
 				}
 				sa, sb, parallel := distinctSites(a.Sites, b.Sites)
@@ -63,6 +77,98 @@ func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config, hb *hb
 		}
 	}
 	return issues
+}
+
+// initOnlyGlobals 返回"仅在全局初始化/init 中写入"的全局根集合。
+// 这些对象在运行期只读，任何读访问都不与初始化写构成竞态。
+func initOnlyGlobals(accesses []*Access) map[*Root]bool {
+	writes := map[*Root][]*Access{}
+	for _, a := range accesses {
+		if a.Kind == Write {
+			writes[a.Loc.Root] = append(writes[a.Loc.Root], a)
+		}
+	}
+	out := map[*Root]bool{}
+	for rt, ws := range writes {
+		if _, ok := rt.Base.(*ssa.Global); !ok {
+			continue
+		}
+		allInit := true
+		for _, w := range ws {
+			if !isInitFn(w.Fn) {
+				allInit = false
+				break
+			}
+		}
+		if allInit {
+			out[rt] = true
+		}
+	}
+	return out
+}
+
+// isInitFn 判断函数是否为包级 init / 全局初始化器（SSA 中均命名为 init）。
+func isInitFn(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	n := fn.Name()
+	return n == "init" || strings.HasPrefix(n, "init#")
+}
+
+// fieldsOverlap 判断两条字段路径是否可能指向同一内存（结构体字段投影）。
+// ".0" 与 ".0.1" 重叠；".0" 与 ".1" 不重叠。含通配（".*"）或解引用（"~"）
+// 的路径只做精确匹配。
+//
+// 整体（""）与字段路径的重叠仅对"值类型结构体/数组"成立：此时 "" 是整个
+// 结构体内存，".0" 是其字段，二者真实重叠（如 range 变量整体赋值 vs 字段读）。
+// 若根是指针/slice/map，"" 指的是指针单元/slice header 本身，而 ".0" 经解析
+// 指向被指物字段，二者是不同内存，不能判为重叠（否则会把"读指针 i"与
+// "写 i.resetChan"误配成竞态，kubernetes#6632 即此类）。
+func fieldsOverlap(rt *Root, p, q string) bool {
+	if p == q {
+		return true
+	}
+	if strings.ContainsAny(p, "*~") || strings.ContainsAny(q, "*~") {
+		return false
+	}
+	if p == "" || q == "" {
+		if !structValueRoot(rt) {
+			return false
+		}
+	}
+	ps, qs := splitField(p), splitField(q)
+	n := len(ps)
+	if len(qs) < n {
+		n = len(qs)
+	}
+	for i := 0; i < n; i++ {
+		if ps[i] != qs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// structValueRoot 判断根对象是否为值类型结构体/数组（而非指针/slice/map 等）。
+// Alloc.Type() 恒为指针，需先解引用一层：*Struct → 值结构体（整体与字段重叠）；
+// **Struct（指针单元）→ 仍是指针（整体读的是指针本身，不与被指物字段重叠）。
+func structValueRoot(rt *Root) bool {
+	if rt == nil || rt.Typ == nil {
+		return false
+	}
+	switch derefElem(rt.Typ).Underlying().(type) {
+	case *types.Struct, *types.Array:
+		return true
+	}
+	return false
+}
+
+func splitField(f string) []string {
+	if f == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimPrefix(f, "."), ".")
 }
 
 func distinctSites(as, bs []int) (int, int, bool) {
