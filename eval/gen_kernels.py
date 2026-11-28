@@ -324,7 +324,7 @@ func main() {
 }
 ''')
 
-K["14-wg-sync"] = (0, True, False, "WaitGroup 建立 HB(M1 未建模→已知FP)", '''
+K["14-wg-sync"] = (0, False, False, "WaitGroup 建立 HB（M2 已建模）", '''
 package main
 
 import "sync"
@@ -343,7 +343,7 @@ func main() {
 }
 ''')
 
-K["15-chan-sync"] = (0, True, False, "channel 建立 HB(M1 未建模→已知FP)", '''
+K["15-chan-sync"] = (0, False, False, "channel 建立 HB（M2 已建模）", '''
 package main
 
 var data int
@@ -359,7 +359,7 @@ func main() {
 }
 ''')
 
-K["16-loop-intra-site"] = (1, False, True, "同站点循环实例间竞争(M1 不展开→已知FN)", '''
+K["16-loop-intra-site"] = (1, False, False, "同站点循环实例间竞争（M2 循环展开 k=2 已覆盖）", '''
 package main
 
 import "sync"
@@ -413,6 +413,76 @@ func main() {
 }
 ''')
 
+# --- M2 新增：库中介 spawn（errgroup）内核，依赖 golang.org/x/sync ---
+# go.sum 需在各内核目录执行一次 `go mod tidy` 生成（已随仓库提交）。
+EG = {}
+
+EG["19-errgroup-race"] = (1, "库中介 spawn：errgroup.Go 启动的多个 goroutine 无保护自增（DC-1）", '''
+package main
+
+import "golang.org/x/sync/errgroup"
+
+var counter int
+
+func main() {
+	var g errgroup.Group
+	for i := 0; i < 2; i++ {
+		g.Go(func() error {
+			counter++
+			return nil
+		})
+	}
+	_ = g.Wait()
+}
+''')
+
+EG["20-errgroup-protected"] = (0, "errgroup 场景下互斥锁仍有效（DC-1 不引入误报）", '''
+package main
+
+import (
+	"sync"
+
+	"golang.org/x/sync/errgroup"
+)
+
+var (
+	mu      sync.Mutex
+	counter int
+)
+
+func main() {
+	var g errgroup.Group
+	for i := 0; i < 2; i++ {
+		g.Go(func() error {
+			mu.Lock()
+			counter++
+			mu.Unlock()
+			return nil
+		})
+	}
+	_ = g.Wait()
+}
+''')
+
+EG["21-errgroup-wait"] = (0, "errgroup.Wait 建立隐式完成 HB（DC-1 的必要配对）", '''
+package main
+
+import "golang.org/x/sync/errgroup"
+
+var data int
+
+func main() {
+	var g errgroup.Group
+	g.Go(func() error {
+		data = 42
+		return nil
+	})
+	_ = g.Wait()
+	println(data)
+}
+''')
+
+
 for name, (races, kfp, kfn, note, code) in K.items():
     d = ROOT / name
     d.mkdir(parents=True, exist_ok=True)
@@ -421,4 +491,14 @@ for name, (races, kfp, kfn, note, code) in K.items():
     (d / "expect.json").write_text(json.dumps(
         {"races": races, "known_fp": kfp, "known_fn": kfn, "note": note},
         ensure_ascii=False, indent=2) + "\n")
-print(f"generated {len(K)} kernels at {ROOT}")
+for name, (races, note, code) in EG.items():
+    d = ROOT / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "go.mod").write_text(
+        "module kernel\n\ngo 1.23\n\nrequire golang.org/x/sync v0.10.0\n")
+    (d / "main.go").write_text(code.lstrip() + "\n")
+    (d / "expect.json").write_text(json.dumps(
+        {"races": races, "known_fp": False, "known_fn": False, "note": note},
+        ensure_ascii=False, indent=2) + "\n")
+
+print(f"generated {len(K) + len(EG)} kernels at {ROOT}")

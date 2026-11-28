@@ -15,7 +15,8 @@ type Root struct {
 	ID    string // 全局唯一：源码位置或全限定名
 	Typ   types.Type
 	Base  ssa.Value
-	Local bool // 每次调用独立的副本/参数 cell：永不跨 goroutine 共享
+	Local bool         // 每次调用独立的副本/参数 cell：永不跨 goroutine 共享
+	Sites map[int]bool // 该对象实际可到达的站点（创建点 + 被 spawn 实参带入）；nil 表示不限
 }
 
 // Loc = 根 + 字段路径。字段路径 ".0.1" 表示字段链，".*" 表示 slice/map 元素折叠，
@@ -84,19 +85,19 @@ func (s LockSet) clone() LockSet {
 
 // Issue 一条竞态报告（每个内存位置至多一条）。
 type Issue struct {
-	LocKey     string `json:"loc"`
-	LocDesc    string `json:"loc_desc"`
-	Confidence string `json:"confidence"` // high | medium
-	Reason     string `json:"reason"`
+	LocKey     string    `json:"loc"`
+	LocDesc    string    `json:"loc_desc"`
+	Confidence string    `json:"confidence"` // high | medium
+	Reason     string    `json:"reason"`
 	A          AccessRef `json:"a"`
 	B          AccessRef `json:"b"`
 }
 
 type AccessRef struct {
-	Pos    string `json:"pos"`
-	Kind   string `json:"kind"`
-	Site   int    `json:"site"`
-	Spawn  string `json:"spawn"` // goroutine 创建位置（main 站点为 "-"）
+	Pos   string `json:"pos"`
+	Kind  string `json:"kind"`
+	Site  int    `json:"site"`
+	Spawn string `json:"spawn"` // goroutine 创建位置（main 站点为 "-"）
 }
 
 type Config struct {

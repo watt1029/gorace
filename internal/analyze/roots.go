@@ -128,6 +128,11 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 		if !x.Heap {
 			rt.Local = true
 		}
+		// 变参 slice 由调用点为本调用构造（per-call），同一被调函数被多个站点
+		// 调用时各实例互不共享。真实仓库中这是最大的一类结构性误报。
+		if x.Comment == "varargs" {
+			rt.Local = true
+		}
 		// 形参 spill cell：槽位本身每次调用独立（Local）。
 		// 指针形参的指向物共享性在 UnOp 加载处透明转发到实参绑定链。
 		if p, ok := r.paramCell(x); ok {

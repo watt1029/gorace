@@ -13,3 +13,4 @@ func main() {
 	_ = g.Wait()
 	println(data)
 }
+

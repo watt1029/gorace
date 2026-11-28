@@ -9,7 +9,7 @@ import (
 	"golang.org/x/tools/go/ssa/ssautil"
 )
 
-// Run 执行 M1 流水线，dir 为目标 Go 模块/包目录。
+// Run 执行 M2 流水线，dir 为目标 Go 模块/包目录。
 func Run(dir string, cfg Config) (*Result, error) {
 	pcfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
@@ -23,7 +23,12 @@ func Run(dir string, cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("load: %w", err)
 	}
 	var errs []string
+	badPkg := map[*types.Package]bool{}
 	packages.Visit(pkgs, nil, func(p *packages.Package) {
+		if len(p.Errors) == 0 {
+			return
+		}
+		badPkg[p.Types] = true
 		for _, e := range p.Errors {
 			errs = append(errs, e.Error())
 		}
@@ -31,8 +36,10 @@ func Run(dir string, cfg Config) (*Result, error) {
 	if len(pkgs) == 0 {
 		return nil, fmt.Errorf("no packages found in %s", dir)
 	}
-	if len(errs) > 0 {
-		return nil, fmt.Errorf("package errors: %v", errs[:min(3, len(errs))])
+	// 真实仓库常有示例/工具目录编译不过（重复 main、互斥 build tag 等），
+	// 单个坏包不应让整次分析失败：跳过它们，只分析可加载的包。
+	if len(badPkg) == len(pkgs) {
+		return nil, fmt.Errorf("all %d packages failed to load: %v", len(pkgs), errs[:min(3, len(errs))])
 	}
 
 	prog, _ := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics|ssa.NaiveForm)
@@ -40,7 +47,9 @@ func Run(dir string, cfg Config) (*Result, error) {
 	// 只分析目标包：标准库/依赖的 SSA 仅用于类型解析，其内部并发不产生报告
 	target := map[*types.Package]bool{}
 	for _, p := range pkgs {
-		target[p.Types] = true
+		if p.Types != nil && !badPkg[p.Types] {
+			target[p.Types] = true
+		}
 	}
 	funcs := map[*ssa.Function]bool{}
 	for fn := range ssautil.AllFunctions(prog) {
@@ -51,6 +60,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 
 	res := newResolver(prog.Fset, funcs)
 	sites, funcSites := buildSites(prog.Fset, res, funcs)
+	markRootSites(res, funcSites, sites)
 	idx := buildSyncIndex(prog.Fset, res, funcs)
 	accesses := extractAccesses(prog.Fset, funcs, funcSites, res)
 	lr := computeLocksets(funcs, idx, sites)
@@ -80,6 +90,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 		"chan_ops_seen":   idx.chanOps,
 		"sync_events":     len(idx.events),
 		"hb_nodes":        hb.size(),
+		"skipped_pkgs":    len(badPkg),
 		"issues":          len(issues),
 	}
 	return &Result{Issues: issues, Stats: stats}, nil

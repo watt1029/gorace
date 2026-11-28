@@ -1,0 +1,7 @@
+# 统一行尾：仓库内所有文本文件以 LF 存储与检出，
+# 避免 Windows 工作副本（core.autocrlf=true 时代）产生全文件假 diff。
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.zip binary
+*.exe binary

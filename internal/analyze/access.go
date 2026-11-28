@@ -50,8 +50,22 @@ func extractAccesses(fset *token.FileSet, funcs map[*ssa.Function]bool,
 		if suppressed(pos) {
 			return
 		}
+		// 对象归属站点过滤：形参 union 会把"A 实例的对象"算到 B 实例的站点上，
+		// 造成跨实例假共享。取函数站点与对象可到达站点的交集（为空则保守回退）。
+		sites := funcSites[fn]
+		if l.Root.Sites != nil {
+			var inter []int
+			for _, s := range sites {
+				if l.Root.Sites[s] {
+					inter = append(inter, s)
+				}
+			}
+			if len(inter) > 0 {
+				sites = inter
+			}
+		}
 		out = append(out, &Access{
-			Loc: l, Kind: kind, Instr: instr, Fn: fn, Pos: pos, Sites: funcSites[fn],
+			Loc: l, Kind: kind, Instr: instr, Fn: fn, Pos: pos, Sites: sites,
 		})
 	}
 

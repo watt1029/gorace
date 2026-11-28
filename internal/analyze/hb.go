@@ -251,6 +251,29 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
+	// 包级 init（含全局变量初始化）在 main 之前完成：init 的所有事件 → main 的所有事件。
+	// 缺这条边时，"init 里写全局配置 / 子 goroutine 读"会被误报成竞态（真实仓库高频）。
+	if fns, ok := siteFn[0]; ok {
+		var mainNodes, initNodes []string
+		for fn := range fns {
+			switch name := fn.Name(); {
+			case name == "main":
+				for _, in := range fns[fn] {
+					mainNodes = append(mainNodes, nodeKey(0, in))
+				}
+			case strings.HasPrefix(name, "init"):
+				for _, in := range fns[fn] {
+					initNodes = append(initNodes, nodeKey(0, in))
+				}
+			}
+		}
+		for _, a := range initNodes {
+			for _, b := range mainNodes {
+				g.addEdge(a, b)
+			}
+		}
+	}
+
 	// 3. spawn 边
 	for _, s := range sites {
 		var spawnInstr ssa.Instruction
@@ -273,11 +296,19 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		if len(parents) == 0 {
 			parents = []int{0}
 		}
+		// spawn 若位于循环中，只有"循环外（支配循环头）"的父上下文访问才能
+		// 证明先于每一次 spawn；循环体内的访问会在后续迭代再次执行，
+		// 不能作为 HB 依据（否则会掩盖"上一迭代 goroutine 与本次迭代写"的竞争）。
+		cyclic := inLoop(spawnInstr.Block())
 		for _, p := range parents {
 			for _, x := range siteFn[p][fn] {
-				if instrBefore(x, spawnInstr, order) {
-					g.addEdge(nodeKey(p, x), entryKey(s.ID))
+				if !instrBefore(x, spawnInstr, order) {
+					continue
 				}
+				if cyclic && inLoop(x.Block()) {
+					continue
+				}
+				g.addEdge(nodeKey(p, x), entryKey(s.ID))
 			}
 		}
 	}
