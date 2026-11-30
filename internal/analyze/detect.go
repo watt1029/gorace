@@ -13,7 +13,7 @@ import (
 // 无有效共同锁保护、且不被 happens-before 覆盖 → 报告。
 // 每个根对象至多一条（RacerD 策略）。M3 起按根分组并做字段投影匹配：
 // 整体写（Field=""）与其字段访问（".0"…）视为同一内存的重叠访问。
-func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config, hb *hbGraph) []Issue {
+func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int, res *resolver, cfg Config, hb *hbGraph) []Issue {
 	byRoot := map[*Root][]*Access{}
 	for _, a := range accesses {
 		byRoot[a.Loc.Root] = append(byRoot[a.Loc.Root], a)
@@ -23,6 +23,10 @@ func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config, hb *hb
 	// init 先于 main 单线程完成，之后所有 goroutine 的读都不构成竞态。
 	// 这是真实仓库里"var m = map{...} 初始化后只读"的高频安全模式。
 	initOnly := initOnlyGlobals(accesses)
+
+	skippedFresh := 0
+	skippedAct := 0
+	ct := newCallTree()
 
 	var issues []Issue
 	for rt, group := range byRoot {
@@ -42,6 +46,21 @@ func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config, hb *hb
 				sa, sb, parallel := distinctSites(a.Sites, b.Sites)
 				if !parallel {
 					continue // 同站点且无克隆 → 只能靠循环展开盲区，暂不判
+				}
+				// 每调用新鲜度（M4-A）：若两个站点是同一条 go 语句的两个不同
+				// 执行实例，而根对象是"每实例独立分配且不逃出实例"的，则两个
+				// 实例访问的必然是不同对象，不构成竞态。
+				if sameSpawnOnly(a.Sites, b.Sites, sites) &&
+					freshPerInstance(a.Loc.Root, spawnInstrOf(sites[sa]), funcSites, sites) {
+					skippedFresh++
+					continue
+				}
+				// 激活内局部对象（M4-B）：根分配在 F 的某次调用里且不逃逸，
+				// 两个访问又都不来自 F 内部 spawn 的子协程 → 二者同在该次调用
+				// 的本线程上，程序顺序必然串行（或分属两次不同激活 = 两个对象）。
+				if activationLocalSkip(rt, a, b, sites, ct) {
+					skippedAct++
+					continue
 				}
 				// 所有站点组合都被 HB 覆盖才排除；任一组合无 HB 关系即保留候选
 				if hbCovers(a, b, hb) {
@@ -76,6 +95,8 @@ func detect(accesses []*Access, sites []*Site, res *resolver, cfg Config, hb *hb
 			issues = append(issues, *best)
 		}
 	}
+	_ = skippedFresh
+	_ = skippedAct
 	return issues
 }
 

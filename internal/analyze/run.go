@@ -98,7 +98,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 	}
 
 	hb := buildHB(accesses, idx.events, funcSites, sites)
-	issues := detect(accesses, sites, res, cfg, hb)
+	issues := detect(accesses, sites, funcSites, res, cfg, hb)
 
 	stats := map[string]int{
 		"functions":       len(funcs),

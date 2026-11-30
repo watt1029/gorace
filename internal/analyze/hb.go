@@ -2,6 +2,7 @@ package analyze
 
 import (
 	"fmt"
+	"go/token"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -137,11 +138,78 @@ func closureEntry(v ssa.Value) *ssa.Function {
 			v = t.X
 		case *ssa.Convert:
 			v = t.X
+		case *ssa.UnOp:
+			// NaiveForm 会把本地闭包变量 spill 到栈槽再加载：追踪唯一一次
+			// 写入槽位的闭包值（多次写入则视为不可静态确定）。
+			if t.Op != token.MUL {
+				return nil
+			}
+			al, ok := t.X.(*ssa.Alloc)
+			if !ok || al.Referrers() == nil {
+				return nil
+			}
+			var only ssa.Value
+			n := 0
+			for _, r := range *al.Referrers() {
+				st, ok := r.(*ssa.Store)
+				if !ok || st.Addr != al {
+					continue
+				}
+				only = st.Val
+				n++
+			}
+			if n != 1 {
+				return nil
+			}
+			v = only
 		default:
 			return nil
 		}
 	}
 	return nil
+}
+
+// callCallee 解析调用的静态被调函数：优先 StaticCallee；对于通过函数值
+// （闭包）发起的动态调用，若函数值可静态解析为某个已知闭包，则返回它。
+// 这让"replyFunc() 这类本地闭包直调"也参与站内跨函数调用边，避免因闭包
+// 调用边界缺失而把"闭包内写 → spawn 后子协程读"误判成无序。
+func callCallee(c *ssa.CallCommon) *ssa.Function {
+	if c == nil || c.IsInvoke() {
+		return nil
+	}
+	if f := c.StaticCallee(); f != nil {
+		return f
+	}
+	return closureEntry(c.Value)
+}
+
+// callSiteRec 记录"某被调函数在某个站点的一次调用点"。
+type callSiteRec struct {
+	site int
+	in   ssa.Instruction
+}
+
+// collectCallSites 汇总站点上下文中的调用点（用于站内跨函数/入口传递边）。
+func collectCallSites(funcSites map[*ssa.Function][]int) map[*ssa.Function][]callSiteRec {
+	out := map[*ssa.Function][]callSiteRec{}
+	for fn, ss := range funcSites {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				c, ok := in.(*ssa.Call)
+				if !ok {
+					continue
+				}
+				callee := callCallee(&c.Call)
+				if callee == nil {
+					continue
+				}
+				for _, s := range ss {
+					out[callee] = append(out[callee], callSiteRec{s, in})
+				}
+			}
+		}
+	}
+	return out
 }
 
 func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site) *hbGraph {
@@ -172,9 +240,21 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
-	// 指令序号表（同块先后判定）
+	// 指令序号表（同块先后判定）。覆盖所有可达函数，而不只是有访问/事件的
+	// 函数：spawn 指令所在函数常常没有直接访问（如空的 worker 包装函数），
+	// 缺它的序号会让"调用先于 spawn"这类判定失效。
 	order := map[ssa.Instruction]int{}
+	for fn := range funcSites {
+		for _, b := range fn.Blocks {
+			for i, in := range b.Instrs {
+				order[in] = i
+			}
+		}
+	}
 	for fn := range collectFuncs(siteFn) {
+		if _, ok := order[firstInstr(fn)]; ok {
+			continue
+		}
 		for _, b := range fn.Blocks {
 			for i, in := range b.Instrs {
 				order[in] = i
@@ -198,28 +278,10 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
+	byCallee := collectCallSites(funcSites)
+
 	// 2. 站内跨函数调用边（callee 在该站点仅一个调用点时；否则可能假 HB）
 	if g.size() <= maxHBNodes {
-		type callSite struct {
-			site int
-			in   ssa.Instruction
-		}
-		byCallee := map[*ssa.Function][]callSite{}
-		for s, fns := range siteFn {
-			for fn := range fns {
-				for _, b := range fn.Blocks {
-					for _, in := range b.Instrs {
-						c, ok := in.(*ssa.Call)
-						if !ok || c.Call.IsInvoke() {
-							continue
-						}
-						if callee := c.Call.StaticCallee(); callee != nil {
-							byCallee[callee] = append(byCallee[callee], callSite{s, in})
-						}
-					}
-				}
-			}
-		}
 		for callee, recs := range byCallee {
 			perSite := map[int][]ssa.Instruction{}
 			for _, r := range recs {
@@ -309,6 +371,38 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 					continue
 				}
 				g.addEdge(nodeKey(p, x), entryKey(s.ID))
+			}
+			// 入口传递（M4-A HB 补全）：父实例的函数入口必然先于其体内任何
+			// spawn，因此入口→子站入口恒成立（对循环内的 spawn 也成立，
+			// 且不会像"循环体访问"那样引入跨迭代的假偏序）。
+			g.addEdge(entryKey(p), entryKey(s.ID))
+			// spawn 之前完成的调用：被调方在本次调用中执行的事件先于 spawn。
+			// 这补上了"闭包内写 → 经本地闭包直调 → 之后才 spawn"的偏序
+			// （gost tcpipForwardRequest 的 t.Port 即此类）。只取该被调方在
+			// 本站点唯一调用点，避免把别处的调用混进来造成假 HB。
+			for callee, recs := range byCallee {
+				if callee == fn {
+					continue
+				}
+				perSite := map[int]int{}
+				for _, r := range recs {
+					perSite[r.site]++
+				}
+				if perSite[p] != 1 {
+					continue
+				}
+				var callIn ssa.Instruction
+				for _, r := range recs {
+					if r.site == p {
+						callIn = r.in
+					}
+				}
+				if callIn == nil || !instrBefore(callIn, spawnInstr, order) {
+					continue
+				}
+				for _, y := range siteFn[p][callee] {
+					g.addEdge(nodeKey(p, y), entryKey(s.ID))
+				}
 			}
 		}
 	}
@@ -438,4 +532,12 @@ func hbCovers(a, b *Access, hb *hbGraph) bool {
 		}
 	}
 	return pairs > 0
+}
+
+// firstInstr 返回函数第一个块的第一条指令（用于判断序号表是否已覆盖该函数）。
+func firstInstr(fn *ssa.Function) ssa.Instruction {
+	if fn == nil || len(fn.Blocks) == 0 || len(fn.Blocks[0].Instrs) == 0 {
+		return nil
+	}
+	return fn.Blocks[0].Instrs[0]
 }

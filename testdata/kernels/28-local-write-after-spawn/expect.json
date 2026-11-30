@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "spawn 之后再写每调用局部对象：同实例内 parent↔child 真竞态，新鲜度规则不得吞掉"
+}
