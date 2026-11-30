@@ -1,0 +1,21 @@
+package main
+
+import "sync"
+
+type task struct{ n int }
+
+var sink int
+
+func main() {
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			t := task{}
+			go func() { sink = t.n }()
+			t.n = i // 发生在 spawn 之后：无 HB，真竞态
+		}(i)
+	}
+	wg.Wait()
+}

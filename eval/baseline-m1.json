@@ -305,7 +305,43 @@
       "Issues": 0,
       "Verdict": "TN",
       "Note": ""
+    },
+    {
+      "Name": "26-closure-call-order",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "闭包直调写 → 之后 spawn 的子协程读：M4 补全调用/入口传递边后应判无竞态"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "27-loop-local-fresh",
+      "Expect": {
+        "races": 0,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "循环内 spawn 的被调函数局部对象每调用独立，跨实例配对是结构性误报（M4 每调用新鲜度）"
+      },
+      "Issues": 0,
+      "Verdict": "TN",
+      "Note": ""
+    },
+    {
+      "Name": "28-local-write-after-spawn",
+      "Expect": {
+        "races": 1,
+        "known_fp": false,
+        "known_fn": false,
+        "note": "spawn 之后再写每调用局部对象：同实例内 parent↔child 真竞态，新鲜度规则不得吞掉"
+      },
+      "Issues": 1,
+      "Verdict": "TP",
+      "Note": ""
     }
   ],
-  "tp": 11
+  "tp": 12
 }
