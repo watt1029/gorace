@@ -280,6 +280,33 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 
 	byCallee := collectCallSites(funcSites)
 
+	// 指令 → 访问表（R4 每迭代新鲜度判定用）。
+	accByInstr := map[ssa.Instruction][]*Access{}
+	for _, a := range accesses {
+		accByInstr[a.Instr] = append(accByInstr[a.Instr], a)
+	}
+	// perIterFresh：指令 x 的全部访问根都是"与 spawn 同一自然循环体内
+	// 分配、且不逃逸"的对象——每次迭代新建（go1.22+ range 变量、循环内
+	// `tmp := v` 拷贝），本迭代的写先于本迭代的 spawn，且子协程只触及
+	// 本迭代的对象，跨迭代配对天然是不同对象。此时循环体内的写可以连
+	// spawn 边（M5 R4：原先整体跳过造成 bCap/range 变量类误报）。
+	perIterFresh := func(x, sp ssa.Instruction) bool {
+		as := accByInstr[x]
+		if len(as) == 0 {
+			return false
+		}
+		for _, a := range as {
+			al, ok := a.Loc.Root.Base.(*ssa.Alloc)
+			if !ok || al.Parent() != sp.Block().Parent() {
+				return false
+			}
+			if !inSameLoopBody(al.Block(), sp.Block()) || escapesInstance(al) {
+				return false
+			}
+		}
+		return true
+	}
+
 	// 2. 站内跨函数调用边（callee 在该站点仅一个调用点时；否则可能假 HB）
 	if g.size() <= maxHBNodes {
 		for callee, recs := range byCallee {
@@ -372,7 +399,7 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 				if !instrBefore(x, spawnInstr, order) {
 					continue
 				}
-				if cyclic && inLoop(x.Block()) {
+				if cyclic && inLoop(x.Block()) && !perIterFresh(x, spawnInstr) {
 					continue
 				}
 				g.addEdge(nodeKey(p, x), entryKey(s.ID))
