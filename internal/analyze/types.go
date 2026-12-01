@@ -44,13 +44,14 @@ func (k AccessKind) String() string {
 
 // Access 一次共享内存访问。
 type Access struct {
-	Loc   Loc
-	Kind  AccessKind
-	Instr ssa.Instruction
-	Fn    *ssa.Function
-	Pos   token.Position
-	Sites []int   // 可能运行在哪些 goroutine 站点（0 = main）
-	Must  LockSet // P4a 填充：访问点必然持有的锁（含 ctxMust）
+	Loc    Loc
+	Kind   AccessKind
+	Instr  ssa.Instruction
+	Fn     *ssa.Function
+	Pos    token.Position
+	Sites  []int   // 可能运行在哪些 goroutine 站点（0 = main）
+	Must   LockSet // P4a 填充：访问点必然持有的锁（含 ctxMust）
+	Atomic bool    // sync/atomic 访问（M5 R10a）：原子-原子不竞态，原子-普通混用竞态
 }
 
 // Site 抽象 goroutine：每个 go 语句（或等价的库中介 spawn）一个站点，

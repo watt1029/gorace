@@ -1,6 +1,7 @@
 package analyze
 
 import (
+
 	"fmt"
 	"go/token"
 	"strings"

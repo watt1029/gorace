@@ -34,7 +34,7 @@ func extractAccesses(fset *token.FileSet, funcs map[*ssa.Function]bool,
 		return false
 	}
 
-	emit := func(fn *ssa.Function, instr ssa.Instruction, l Loc, kind AccessKind) {
+	emitA := func(fn *ssa.Function, instr ssa.Instruction, l Loc, kind AccessKind, atomic bool) {
 		if l.Root.Local || isSyncOrChan(l.Root.Typ) {
 			return
 		}
@@ -65,8 +65,11 @@ func extractAccesses(fset *token.FileSet, funcs map[*ssa.Function]bool,
 			}
 		}
 		out = append(out, &Access{
-			Loc: l, Kind: kind, Instr: instr, Fn: fn, Pos: pos, Sites: sites,
+			Loc: l, Kind: kind, Instr: instr, Fn: fn, Pos: pos, Sites: sites, Atomic: atomic,
 		})
+	}
+	emit := func(fn *ssa.Function, instr ssa.Instruction, l Loc, kind AccessKind) {
+		emitA(fn, instr, l, kind, false)
 	}
 
 	for fn := range funcs {
@@ -93,8 +96,41 @@ func extractAccesses(fset *token.FileSet, funcs map[*ssa.Function]bool,
 				case *ssa.Lookup:
 					if _, ok := v.X.Type().Underlying().(*types.Map); ok {
 						for _, l := range res.resolve(v.X) {
-							emit(fn, v, Loc{Root: l.Root, Field: l.Field + ".*"}, Read)
+							emitA(fn, v, Loc{Root: l.Root, Field: l.Field + ".*"}, Read, false)
 						}
+					}
+				case *ssa.Call:
+					// M5 R10a：sync/atomic 访问。原子-原子同址不构成竞态；
+					// 原子与普通访问混用即竞态（Go 内存模型）。函数形式
+					// atomic.AddInt64(&n,…) 与方法形式 (*atomic.Int64).Add 同构。
+					if v.Call.IsInvoke() || len(v.Call.Args) == 0 {
+						continue
+					}
+					f := v.Call.StaticCallee()
+					if f == nil {
+						continue
+					}
+					qn := qualifiedName(f)
+					if !strings.HasPrefix(qn, "sync/atomic.") {
+						continue
+					}
+					name := qn[len("sync/atomic."):]
+					if i := strings.LastIndex(name, "."); i >= 0 {
+						name = name[i+1:] // Int64.Add → Add
+					}
+					var kind AccessKind
+					switch {
+					case strings.HasPrefix(name, "Load"):
+						kind = Read
+					case strings.HasPrefix(name, "Store"), strings.HasPrefix(name, "Add"),
+						strings.HasPrefix(name, "Swap"), strings.HasPrefix(name, "CompareAndSwap"),
+						strings.HasPrefix(name, "And"), strings.HasPrefix(name, "Or"):
+						kind = Write
+					default:
+						continue
+					}
+					for _, l := range res.resolve(v.Call.Args[0]) {
+						emitA(fn, v, l, kind, true)
 					}
 				}
 			}

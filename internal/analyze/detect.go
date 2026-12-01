@@ -40,7 +40,7 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 			// "sink = i" 只有一条指令，但它随同一 go 语句的多个实例并发执行，
 			// 写-写竞态不依赖第二条访问指令。元素折叠路径（".*"）不自配对：
 			// data[i] 各实例下标不同，折叠后无法区分（h26/h27/h32 类 TN）。
-			if a := group[i]; a.Kind == Write && selfPairable(a.Loc.Field) {
+			if a := group[i]; a.Kind == Write && !a.Atomic && selfPairable(a.Loc.Field) {
 				if iss, ok := selfInstanceRace(a, rt, sites, funcSites, res, hb, ct); ok {
 					if best == nil || (best.Confidence != "high" && iss.Confidence == "high") {
 						best = &iss
@@ -51,6 +51,9 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 				a, b := group[i], group[j]
 				if a.Kind == Read && b.Kind == Read {
 					continue
+				}
+				if a.Atomic && b.Atomic {
+					continue // 原子-原子同址访问由 runtime 保证顺序，非竞态
 				}
 				if !fieldsOverlap(a.Loc.Root, a.Loc.Field, b.Loc.Field) {
 					continue
@@ -86,6 +89,9 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 					conf = "medium" // 有锁但无共同保护：可能涉及 M2 的 HB 场景
 				}
 				reason := "两个 goroutine 站点访问同一内存位置，无共同锁保护"
+				if a.Atomic != b.Atomic {
+					reason = "原子访问与普通访问混用同一内存（Go 内存模型：混用即竞态）"
+				}
 				if hasSharedOnly(a.Must, b.Must) && (a.Kind == Write || b.Kind == Write) {
 					reason = "写访问仅受 RLock（共享锁）保护，读锁不互斥写"
 					conf = "high"

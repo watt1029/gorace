@@ -197,6 +197,15 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 			}
 			var out []Loc
 			for _, l := range r.resolve(x.X) {
+				// M5：经自由变量/绑定链间接拿到的形参 spill cell，加载同样
+				// 转发到实参指向物（否则 defer inner.Done() 的对象键落在
+				// cell 上，与 main 里 inner.Wait() 的键不同，Done→Wait 边缺失）。
+				if a, ok := l.Root.Base.(*ssa.Alloc); ok && l.Field == "" {
+					if p, ok := r.paramCell(a); ok && pointerLike(p.Type()) {
+						out = append(out, r.union(r.paramBinds[p])...)
+						continue
+					}
+				}
 				out = append(out, Loc{Root: l.Root, Field: l.Field + "~"})
 			}
 			return out
