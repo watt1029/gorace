@@ -4,6 +4,7 @@ import (
 
 
 
+
 	"fmt"
 	"go/token"
 	"strings"
@@ -417,6 +418,25 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 			// spawn，因此入口→子站入口恒成立（对循环内的 spawn 也成立，
 			// 且不会像"循环体访问"那样引入跨迭代的假偏序）。
 			g.addEdge(entryKey(p), entryKey(s.ID))
+			// M5 R4b：spawn 在循环内、但 spawn 所在函数是被调用的（闭包/
+			// 辅助函数）——调用方在调用点之前、循环之外的访问先于该函数
+			// 的每次激活，从而先于其体内每个 spawn 实例。cyclic 跳过只应
+			// 作用于"循环体内的访问"，不应吞掉调用方链上的循环外写
+			// （cockroach_6181：db 初始化在调用 pauseLookup… 之前）。
+			if cyclic {
+				for _, r := range byCallee[fn] {
+					if r.site != p {
+						continue
+					}
+					ci := r.in
+					caller := ci.Block().Parent()
+					for _, x := range siteFn[p][caller] {
+						if instrBefore(x, ci, order) && !inLoop(x.Block()) {
+							g.addEdge(nodeKey(p, x), entryKey(s.ID))
+						}
+					}
+				}
+			}
 			// spawn 之前完成的调用：被调方在本次调用中执行的事件先于 spawn。
 			// 这补上了"闭包内写 → 经本地闭包直调 → 之后才 spawn"的偏序
 			// （gost tcpipForwardRequest 的 t.Port 即此类）。只取该被调方在
