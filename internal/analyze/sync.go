@@ -210,12 +210,12 @@ func buildSyncIndex(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]
 				switch v := in.(type) {
 				case *ssa.Send:
 					idx.chanOps++
-					add(EvSend, in, fn, res.resolve(v.Chan), nil)
+					add(EvSend, in, fn, res.chanLocs(v.Chan), nil)
 					continue
 				case *ssa.UnOp:
 					if v.Op == token.ARROW {
 						idx.chanOps++
-						add(EvRecv, in, fn, res.resolve(v.X), nil)
+						add(EvRecv, in, fn, res.chanLocs(v.X), nil)
 					}
 					continue
 				case *ssa.Select:
@@ -246,7 +246,7 @@ func buildSyncIndex(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]
 							}
 							evInstr = blk.Instrs[0]
 						}
-						add(EvRecv, evInstr, fn, res.resolve(st.Chan), nil)
+						add(EvRecv, evInstr, fn, res.chanLocs(st.Chan), nil)
 					}
 					continue
 				case *ssa.Call:
@@ -260,7 +260,7 @@ func buildSyncIndex(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]
 					continue
 				}
 				if bi, ok := c.Value.(*ssa.Builtin); ok && bi.Name() == "close" && len(c.Args) > 0 {
-					add(EvClose, in, fn, res.resolve(c.Args[0]), nil)
+					add(EvClose, in, fn, res.chanLocs(c.Args[0]), nil)
 					continue
 				}
 				if c.IsInvoke() || len(c.Args) == 0 {

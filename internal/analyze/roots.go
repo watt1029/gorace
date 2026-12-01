@@ -27,6 +27,10 @@ type resolver struct {
 	storeIdx   map[string][]*ssa.Function // Loc.Key → 存入该位置的闭包函数
 	fieldIdx   map[string][]*ssa.Function // 类型+字段序号 → 闭包（容器中转根不一致时回退）
 	storeBuilt bool
+	// M5 R11：容器元素流。chan/map 中传入的对象与取出的值共享根。
+	flowBuilt bool
+	chanSends map[string][]ssa.Value // chanKey → send 的值
+	mapStores map[string][]ssa.Value // map Loc.Key → 存入的值
 }
 
 func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*ssa.CallCommon]*ssa.Function) *resolver {
@@ -41,6 +45,8 @@ func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*
 		allFuncs:     funcs,
 		storeIdx:     map[string][]*ssa.Function{},
 		fieldIdx:     map[string][]*ssa.Function{},
+		chanSends:    map[string][]ssa.Value{},
+		mapStores:    map[string][]ssa.Value{},
 	}
 	for fn := range funcs {
 		for _, b := range fn.Blocks {
@@ -216,6 +222,24 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 				if p, ok := r.paramCell(a); ok && pointerLike(p.Type()) {
 					return r.union(r.paramBinds[p]) // 透过指针形参 cell 加载 → 实参指向物
 				}
+				// M5 R11：spill cell 存的是指针值（t := <-ch; p := &x 等）
+				// → 加载转发到存入值的根（此前落在 cell 自身，Local 被过滤
+				// 或归因错误）。非指针内容（标量 cell）仍即 cell 本身。
+				if refs := a.Referrers(); refs != nil {
+					var vals []ssa.Value
+					allFlow := true
+					for _, rr := range *refs {
+						if st, ok := rr.(*ssa.Store); ok && st.Addr == a {
+							vals = append(vals, st.Val)
+							if !isFlowValue(st.Val) {
+								allFlow = false
+							}
+						}
+					}
+					if len(vals) > 0 && (allFlow || sentCell(a)) {
+						return r.union(vals)
+					}
+				}
 				return r.resolve(x.X) // &local 的解引用即 local 本身
 			}
 			var out []Loc
@@ -233,7 +257,68 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 			}
 			return out
 		}
+		if x.Op == token.ARROW {
+			// M5 R11：channel 接收值 = 该通道所有 send 值的根并集
+			// （此前落在通道根本身，被 isSyncOrChan 过滤 → 漏报）。
+			r.buildFlow()
+			var vs []ssa.Value
+			for _, l := range r.chanLocs(x.X) {
+				vs = append(vs, r.chanSends[chanKey(l.Key())]...)
+			}
+			if len(vs) > 0 {
+				return r.union(vs)
+			}
+			return []Loc{{Root: r.root("synth:"+r.posID(x), x.Type(), x)}}
+		}
 		return r.resolve(x.X)
+	case *ssa.Lookup:
+		// M5 R11：map 取值 = 该 map 所有存入值的根并集。
+		if _, ok := x.X.Type().Underlying().(*types.Map); ok {
+			r.buildFlow()
+			var vs []ssa.Value
+			for _, l := range r.resolve(x.X) {
+				vs = append(vs, r.mapStores[l.Key()]...)
+			}
+			if len(vs) > 0 {
+				return r.union(vs)
+			}
+		}
+		return []Loc{{Root: r.root("synth:"+r.posID(x), x.Type(), x)}}
+	case *ssa.Extract:
+		// select 接收值 / map range 值：同样回溯元素流。
+		r.buildFlow()
+		switch src := x.Tuple.(type) {
+		case *ssa.Select:
+			if x.Index > 0 {
+				ri := 0
+				for _, st := range src.States {
+					if st.Dir != types.RecvOnly {
+						continue
+					}
+					ri++
+					if ri == x.Index {
+						var vs []ssa.Value
+						for _, l := range r.chanLocs(st.Chan) {
+							vs = append(vs, r.chanSends[chanKey(l.Key())]...)
+						}
+						if len(vs) > 0 {
+							return r.union(vs)
+						}
+					}
+				}
+			}
+		case *ssa.Next:
+			if !src.IsString && x.Index == 2 {
+				var vs []ssa.Value
+				for _, l := range r.resolve(src.Iter) {
+					vs = append(vs, r.mapStores[l.Key()]...)
+				}
+				if len(vs) > 0 {
+					return r.union(vs)
+				}
+			}
+		}
+		return []Loc{{Root: r.root("synth:"+r.posID(x), x.Type(), x)}}
 	case *ssa.ChangeType:
 		return r.resolve(x.X)
 	case *ssa.Convert:
@@ -430,4 +515,110 @@ func (r *resolver) storedCallee(v ssa.Value) *ssa.Function {
 		}
 	}
 	return nil
+}
+
+// buildFlow 惰性建立容器元素流索引（chan send / map store）。
+func (r *resolver) buildFlow() {
+	if r.flowBuilt {
+		return
+	}
+	r.flowBuilt = true
+	for fn := range r.allFuncs {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				switch st := in.(type) {
+				case *ssa.Send:
+					for _, l := range r.chanLocs(st.Chan) {
+						k := chanKey(l.Key())
+						r.chanSends[k] = append(r.chanSends[k], st.X)
+					}
+				case *ssa.MapUpdate:
+					for _, l := range r.resolve(st.Map) {
+						r.mapStores[l.Key()] = append(r.mapStores[l.Key()], st.Value)
+					}
+				}
+			}
+		}
+	}
+}
+
+// chanLocs 归一化 channel 身份：spill cell（捕获/落地）两侧对称地
+// 穿透到存入的 chan 值，避免"加载侧转发、捕获侧不转发"的键不一致。
+func (r *resolver) chanLocs(v ssa.Value) []Loc {
+	cur := r.resolve(v)
+	// 多层 spill（闭包内 freevar 再落地）需迭代穿透到不动点。
+	for i := 0; i < 4; i++ {
+		var next []Loc
+		changed := false
+		for _, l := range cur {
+			if a, ok := l.Root.Base.(*ssa.Alloc); ok && l.Field == "" {
+				if refs := a.Referrers(); refs != nil {
+					var vals []ssa.Value
+					allFlow := true
+					for _, rr := range *refs {
+						if st, ok := rr.(*ssa.Store); ok && st.Addr == a {
+							vals = append(vals, st.Val)
+							if !isFlowValue(st.Val) {
+								allFlow = false
+							}
+						}
+					}
+					if len(vals) > 0 && allFlow {
+						next = append(next, r.union(vals)...)
+						changed = true
+						continue
+					}
+				}
+			}
+			next = append(next, l)
+		}
+		cur = next
+		if !changed {
+			break
+		}
+	}
+	return cur
+}
+
+// isFlowValue：值来自容器接收/取出（channel recv、map lookup/range、
+// select 接收）。只有这类值的 spill cell 才做加载转发——普通指针
+// 别名（p := &x）的转发会把大量每调用局部对象暴露成跨实例假共享。
+func isFlowValue(v ssa.Value) bool {
+	switch x := v.(type) {
+	case *ssa.UnOp:
+		return x.Op == token.ARROW
+	case *ssa.Lookup:
+		_, ok := x.X.Type().Underlying().(*types.Map)
+		return ok
+	case *ssa.Extract:
+		switch x.Tuple.(type) {
+		case *ssa.Select, *ssa.Next:
+			return true
+		}
+	}
+	return false
+}
+
+// sentCell：spill cell 的加载值被直接 send 到 channel——对象经通道
+// 共享，加载应转发到存入的对象根（h29：生产者 &T{} 经 ch 传给消费者）。
+func sentCell(a *ssa.Alloc) bool {
+	refs := a.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, rr := range *refs {
+		u, ok := rr.(*ssa.UnOp)
+		if !ok || u.Op != token.MUL {
+			continue
+		}
+		if u.Referrers() == nil {
+			continue
+		}
+		for _, ur := range *u.Referrers() {
+			if sd, ok := ur.(*ssa.Send); ok && sd.X == u {
+				return true
+			}
+		}
+	}
+	return false
 }
