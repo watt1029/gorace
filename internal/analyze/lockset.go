@@ -53,7 +53,7 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 			spawnEntry[s.Entry] = true
 		}
 	}
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		for _, b := range fn.Blocks {
 			for _, instr := range b.Instrs {
 				var c *ssa.CallCommon
@@ -82,7 +82,7 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 	// 全局不动点：反复扫描所有函数直到摘要稳定
 	for pass := 0; pass < 10; pass++ {
 		changed := false
-		for fn := range funcs {
+		for _, fn := range sortedFuncs(funcs) {
 			s, mustAt := analyzeFuncLocks(fn, idx, lr.summaries)
 			for instr, m := range mustAt {
 				lr.mustAt[instr] = m
@@ -99,7 +99,7 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 	}
 
 	// ctxMust：所有静态调用点 must 的交集；入口函数（main/init/spawn）并入空集
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		ctx := LockSet{}
 		cs := callSites[fn]
 		if fn.Name() == "main" || fn.Name() == "init" || spawnEntry[fn] || len(cs) == 0 {

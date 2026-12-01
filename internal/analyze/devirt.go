@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"sort"
 	"go/types"
 
 	"golang.org/x/tools/go/ssa"
@@ -16,17 +17,20 @@ import (
 // 该 invoke 解析为该函数。多实现不解析（保持原有盲区，宁漏勿错）。
 func buildInvokeTargets(prog *ssa.Program, funcs map[*ssa.Function]bool) map[*ssa.CallCommon]*ssa.Function {
 	byObj := map[types.Object]*ssa.Function{}
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		if o := fn.Object(); o != nil {
 			byObj[o] = fn
 		}
 	}
 	var runtime []types.Type
 	runtime = append(runtime, prog.RuntimeTypes()...)
+	sort.Slice(runtime, func(i, j int) bool {
+		return types.TypeString(runtime[i], nil) < types.TypeString(runtime[j], nil)
+	})
 
 	out := map[*ssa.CallCommon]*ssa.Function{}
 	cache := map[string]*ssa.Function{}
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
 				var c *ssa.CallCommon

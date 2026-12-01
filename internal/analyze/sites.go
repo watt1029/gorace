@@ -119,7 +119,7 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 		return s.ID
 	}
 
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		// main / init 归属站点 0
 		if fn.Name() == "main" || fn.Name() == "init" {
 			entrySites[fn] = append(entrySites[fn], 0)

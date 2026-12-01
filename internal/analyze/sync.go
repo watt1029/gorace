@@ -202,7 +202,7 @@ func buildSyncIndex(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]
 		}
 	}
 
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
 				curDeferred = false

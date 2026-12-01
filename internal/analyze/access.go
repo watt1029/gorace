@@ -72,7 +72,7 @@ func extractAccesses(fset *token.FileSet, funcs map[*ssa.Function]bool,
 		emitA(fn, instr, l, kind, false)
 	}
 
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		if len(funcSites[fn]) == 0 {
 			continue // 不可达函数
 		}

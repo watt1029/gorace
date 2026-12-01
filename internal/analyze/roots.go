@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"sort"
 	"fmt"
 	"go/token"
 	"go/types"
@@ -48,7 +49,7 @@ func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*
 		chanSends:    map[string][]ssa.Value{},
 		mapStores:    map[string][]ssa.Value{},
 	}
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		for _, b := range fn.Blocks {
 			for _, instr := range b.Instrs {
 				switch v := instr.(type) {
@@ -113,6 +114,25 @@ func (r *resolver) root(id string, typ types.Type, base ssa.Value) *Root {
 
 func (r *resolver) posID(v ssa.Value) string {
 	return r.fset.Position(v.Pos()).String()
+}
+
+
+// sortedFuncs 以稳定顺序返回函数集合。所有索引构建（paramBinds/storeIdx/
+// chanSends/mapStores 等）按此顺序 append，保证 resolve 的递归遍历顺序确定，
+// 从而环截断+记忆化的结果确定（消除 map 迭代导致的报告集合抖动）。
+func sortedFuncs(funcs map[*ssa.Function]bool) []*ssa.Function {
+	out := make([]*ssa.Function, 0, len(funcs))
+	for fn := range funcs {
+		out = append(out, fn)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ki, kj := out[i].RelString(nil), out[j].RelString(nil)
+		if ki != kj {
+			return ki < kj
+		}
+		return out[i].Pos() < out[j].Pos()
+	})
+	return out
 }
 
 // resolve 返回值 v 可能指向/代表的抽象内存位置集合。
@@ -457,7 +477,7 @@ func (r *resolver) storedCallee(v ssa.Value) *ssa.Function {
 	}
 	if !r.storeBuilt {
 		r.storeBuilt = true
-		for fn := range r.allFuncs {
+		for _, fn := range sortedFuncs(r.allFuncs) {
 			for _, b := range fn.Blocks {
 				for _, in := range b.Instrs {
 					st, ok := in.(*ssa.Store)
@@ -523,7 +543,7 @@ func (r *resolver) buildFlow() {
 		return
 	}
 	r.flowBuilt = true
-	for fn := range r.allFuncs {
+	for _, fn := range sortedFuncs(r.allFuncs) {
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
 				switch st := in.(type) {
