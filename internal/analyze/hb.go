@@ -2,6 +2,7 @@ package analyze
 
 import (
 
+
 	"fmt"
 	"go/token"
 	"strings"
@@ -30,10 +31,13 @@ const maxHBNodes = 30000
 type hbGraph struct {
 	adj  map[string]map[string]struct{}
 	memo map[[2]string]bool
+	// onceBody：作为 sync.Once.Do 回调的函数——其体全局至多执行一次，
+	// 跨实例自配对/同体互配对不构成竞态（M5）。
+	onceBody map[*ssa.Function]bool
 }
 
 func newHBGraph() *hbGraph {
-	return &hbGraph{adj: map[string]map[string]struct{}{}, memo: map[[2]string]bool{}}
+	return &hbGraph{adj: map[string]map[string]struct{}{}, memo: map[[2]string]bool{}, onceBody: map[*ssa.Function]bool{}}
 }
 
 func (g *hbGraph) register(n string) {
@@ -546,14 +550,36 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
+	// Once：Do 回调体只执行一次，且先于**所有** Do 返回（跨站点/跨实例，
+	// M5：原先只连同站点，两个并发实例各自 Do 时回调写 vs 另一实例读误报）。
+	// 按 (对象, 回调函数) 分组：同一 Once 传不同回调的病态用法不跨组连边。
+	type onceKey struct {
+		obj   string
+		entry *ssa.Function
+	}
+	onceGroups := map[onceKey][]*SyncEvent{}
 	for _, e := range onceDos {
 		entry := closureEntry(e.Target)
 		if entry == nil {
 			continue
 		}
-		for _, s := range funcSites[e.Fn] {
-			for _, y := range siteFn[s][entry] {
-				g.addEdge(nodeKey(s, y), nodeKey(s, e.Instr))
+		k := onceKey{e.Obj, entry}
+		onceGroups[k] = append(onceGroups[k], e)
+	}
+	for k, es := range onceGroups {
+		g.onceBody[k.entry] = true
+		var body, rets []string
+		for _, e := range es {
+			for _, s := range funcSites[e.Fn] {
+				for _, y := range siteFn[s][k.entry] {
+					body = append(body, nodeKey(s, y))
+				}
+				rets = append(rets, nodeKey(s, e.Instr))
+			}
+		}
+		for _, a := range body {
+			for _, b := range rets {
+				g.addEdge(a, b)
 			}
 		}
 	}

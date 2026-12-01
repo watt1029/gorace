@@ -82,7 +82,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 	markRootSites(res, funcSites, sites)
 	idx := buildSyncIndex(prog.Fset, res, funcs)
 	accesses := extractAccesses(prog.Fset, funcs, funcSites, res)
-	lr := computeLocksets(funcs, idx, sites)
+	lr := computeLocksets(funcs, idx, sites, res)
 
 	// 填充访问点有效锁集 = 函数内 must ∪ ctxMust
 	for _, a := range accesses {

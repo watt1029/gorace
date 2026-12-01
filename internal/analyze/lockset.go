@@ -38,7 +38,7 @@ func lockMeet(a, b LockSet) LockSet {
 	return out
 }
 
-func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site) *lockResult {
+func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site, res *resolver) *lockResult {
 	lr := &lockResult{
 		mustAt:    map[ssa.Instruction]LockSet{},
 		summaries: map[*ssa.Function]*funcSummary{},
@@ -63,10 +63,16 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 				case *ssa.Defer:
 					c = &v.Call
 				}
-				if c == nil || c.IsInvoke() {
+				if c == nil {
 					continue
 				}
-				if f := c.StaticCallee(); f != nil {
+				var f *ssa.Function
+				if c.IsInvoke() {
+					f = res.invokeCallee[c] // M5 R10c
+				} else if f = c.StaticCallee(); f == nil {
+					f = res.storedCallee(c.Value) // M5：经字段中转的闭包调用
+				}
+				if f != nil {
 					callSites[f] = append(callSites[f], instr)
 				}
 			}

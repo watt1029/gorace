@@ -55,6 +55,9 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 				if a.Atomic && b.Atomic {
 					continue // 原子-原子同址访问由 runtime 保证顺序，非竞态
 				}
+				if a.Fn == b.Fn && hb != nil && hb.onceBody[a.Fn] {
+					continue // Once 回调体全局只执行一次：同体访问属同一次执行
+				}
 				if !fieldsOverlap(a.Loc.Root, a.Loc.Field, b.Loc.Field) {
 					continue
 				}
@@ -167,6 +170,9 @@ func selfPairable(field string) bool {
 // HB 覆盖、共同锁保护。
 func selfInstanceRace(a *Access, rt *Root, sites []*Site, funcSites map[*ssa.Function][]int,
 	res *resolver, hb *hbGraph, ct *callTree) (Issue, bool) {
+	if hb != nil && hb.onceBody[a.Fn] {
+		return Issue{}, false // Once 回调体只执行一次，无跨实例自竞争
+	}
 	for _, sa := range a.Sites {
 		for _, sb := range a.Sites {
 			if sa >= sb || !sameSpawnInstances(sites, sa, sb) {

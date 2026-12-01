@@ -2,6 +2,7 @@ package analyze
 
 import (
 	"fmt"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"strings"
@@ -120,6 +121,64 @@ func chanKey(k string) string {
 	return k
 }
 
+// selectCaseBlock 定位 select 第 i 个 case 的分支体块：SSA 将 select
+//  lowering 为 Extract(#0)=命中序号，随后与常量比较的 If 链。返回
+// "序号==i"一侧的后继块；定位失败返回 nil。
+func selectCaseBlock(sel *ssa.Select, i int) *ssa.BasicBlock {
+	refs := sel.Referrers()
+	if refs == nil {
+		return nil
+	}
+	var index *ssa.Extract
+	for _, r := range *refs {
+		if e, ok := r.(*ssa.Extract); ok && e.Index == 0 {
+			index = e
+			break
+		}
+	}
+	if index == nil || index.Referrers() == nil {
+		return nil
+	}
+	for _, r := range *index.Referrers() {
+		bin, ok := r.(*ssa.BinOp)
+		if !ok || (bin.Op != token.EQL && bin.Op != token.NEQ) {
+			continue
+		}
+		other, isConst := constIntOf(bin.X, bin.Y, index)
+		if !isConst || other != i {
+			continue
+		}
+		for _, u := range *bin.Referrers() {
+			iff, ok := u.(*ssa.If)
+			if !ok || iff.Cond != bin {
+				continue
+			}
+			eqSucc := iff.Block().Succs[0] // EQL 为真 → 相等分支
+			if bin.Op == token.NEQ {
+				eqSucc = iff.Block().Succs[1]
+			}
+			return eqSucc
+		}
+	}
+	return nil
+}
+
+// constIntOf 返回二元比较中除 index 外的常量操作数值。
+func constIntOf(x, y ssa.Value, index *ssa.Extract) (int, bool) {
+	var c *ssa.Const
+	switch {
+	case x == index:
+		c, _ = y.(*ssa.Const)
+	case y == index:
+		c, _ = x.(*ssa.Const)
+	}
+	if c == nil || c.Value == nil {
+		return 0, false
+	}
+	v, ok := constant.Int64Val(constant.ToInt(c.Value))
+	return int(v), ok
+}
+
 func buildSyncIndex(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool) *syncIndex {
 	idx := &syncIndex{ops: map[ssa.Instruction]*syncOp{}, deferUnlocks: map[*ssa.Function][]string{}}
 	curDeferred := false
@@ -157,6 +216,37 @@ func buildSyncIndex(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]
 					if v.Op == token.ARROW {
 						idx.chanOps++
 						add(EvRecv, in, fn, res.resolve(v.X), nil)
+					}
+					continue
+				case *ssa.Select:
+					// M5 R10d：select 分支接收。事件节点 placement：
+					// ① 全接收且无 default——任何路径都发生一次接收，事件
+					//    放在 Select 指令处（汇聚块后的读被支配，可连边）。
+					//    近似：多路接收按各通道分别建边（可能命中的是另一
+					//    路），与唯一 send/recv 配对规则叠加后使用。
+					// ② 混合 select——事件放在该接收分支的分支体首指令
+					//    （分支体内的读被其支配）；定位失败则不建（保守）。
+					idx.chanOps++
+					allRecv := v.Blocking // Blocking=true 即无 default
+					for _, st := range v.States {
+						if st.Dir != types.RecvOnly {
+							allRecv = false
+							break
+						}
+					}
+					for i, st := range v.States {
+						if st.Dir != types.RecvOnly {
+							continue
+						}
+						var evInstr ssa.Instruction = v
+						if !allRecv {
+							blk := selectCaseBlock(v, i)
+							if blk == nil || len(blk.Instrs) == 0 {
+								continue
+							}
+							evInstr = blk.Instrs[0]
+						}
+						add(EvRecv, evInstr, fn, res.resolve(st.Chan), nil)
 					}
 					continue
 				case *ssa.Call:

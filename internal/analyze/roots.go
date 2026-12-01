@@ -22,6 +22,11 @@ type resolver struct {
 	visiting   map[ssa.Value]bool
 	// invokeCallee：单实现去虚化结果（M5 R10c，run.go 注入）。
 	invokeCallee map[*ssa.CallCommon]*ssa.Function
+	// M5：经内存（结构体字段/全局）中转的闭包调用解析。
+	allFuncs   map[*ssa.Function]bool
+	storeIdx   map[string][]*ssa.Function // Loc.Key → 存入该位置的闭包函数
+	fieldIdx   map[string][]*ssa.Function // 类型+字段序号 → 闭包（容器中转根不一致时回退）
+	storeBuilt bool
 }
 
 func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*ssa.CallCommon]*ssa.Function) *resolver {
@@ -33,6 +38,9 @@ func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*
 		roots:        map[ssa.Value][]Loc{},
 		visiting:     map[ssa.Value]bool{},
 		invokeCallee: invoke,
+		allFuncs:     funcs,
+		storeIdx:     map[string][]*ssa.Function{},
+		fieldIdx:     map[string][]*ssa.Function{},
 	}
 	for fn := range funcs {
 		for _, b := range fn.Blocks {
@@ -352,4 +360,74 @@ func (r *resolver) describe(l Loc) string {
 		return fmt.Sprintf("%s%s", name, l.Field)
 	}
 	return name
+}
+
+// storedCallee 解析"从内存加载后调用"的函数值（entry.cancel() 类）：
+// 加载源位置若全局恰好只存入过一个闭包/函数，则解析为该函数。
+// 供 lockset 收集调用点 must（写侧闭包在调用方锁内执行）。
+func (r *resolver) storedCallee(v ssa.Value) *ssa.Function {
+	u, ok := v.(*ssa.UnOp)
+	if !ok || u.Op != token.MUL {
+		return nil
+	}
+	if !r.storeBuilt {
+		r.storeBuilt = true
+		for fn := range r.allFuncs {
+			for _, b := range fn.Blocks {
+				for _, in := range b.Instrs {
+					st, ok := in.(*ssa.Store)
+					if !ok {
+						continue
+					}
+					var cf *ssa.Function
+					switch x := st.Val.(type) {
+					case *ssa.MakeClosure:
+						cf, _ = x.Fn.(*ssa.Function)
+					case *ssa.Function:
+						cf = x
+					}
+					if cf == nil {
+						continue
+					}
+					for _, l := range r.resolve(st.Addr) {
+						r.storeIdx[l.Key()] = append(r.storeIdx[l.Key()], cf)
+					}
+					if fa, ok := st.Addr.(*ssa.FieldAddr); ok {
+						k := types.TypeString(fa.X.Type(), nil) + "#" + strconv.Itoa(fa.Field)
+						r.fieldIdx[k] = append(r.fieldIdx[k], cf)
+					}
+				}
+			}
+		}
+	}
+	var found *ssa.Function
+	n := 0
+	for _, l := range r.resolve(u.X) {
+		for _, f := range r.storeIdx[l.Key()] {
+			if f != found {
+				found = f
+				n++
+			}
+		}
+	}
+	if n == 1 {
+		return found
+	}
+	// 回退：加载源经容器（map 查找等）变成不透明根时，按"同类型同字段
+	// 全局唯一存入闭包"解析（实例不敏感，lockset 的 meet 语义可承受）。
+	if fa, ok := u.X.(*ssa.FieldAddr); ok {
+		k := types.TypeString(fa.X.Type(), nil) + "#" + strconv.Itoa(fa.Field)
+		var f2 *ssa.Function
+		n2 := 0
+		for _, f := range r.fieldIdx[k] {
+			if f != f2 {
+				f2 = f
+				n2++
+			}
+		}
+		if n2 == 1 {
+			return f2
+		}
+	}
+	return nil
 }
