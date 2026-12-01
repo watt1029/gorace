@@ -36,6 +36,17 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 		}
 		var best *Issue
 		for i := 0; i < len(group); i++ {
+			// M5 R9：同一条写指令的多个并发实例自配对。嵌套 spawn 场景里
+			// "sink = i" 只有一条指令，但它随同一 go 语句的多个实例并发执行，
+			// 写-写竞态不依赖第二条访问指令。元素折叠路径（".*"）不自配对：
+			// data[i] 各实例下标不同，折叠后无法区分（h26/h27/h32 类 TN）。
+			if a := group[i]; a.Kind == Write && selfPairable(a.Loc.Field) {
+				if iss, ok := selfInstanceRace(a, rt, sites, funcSites, res, hb, ct); ok {
+					if best == nil || (best.Confidence != "high" && iss.Confidence == "high") {
+						best = &iss
+					}
+				}
+			}
 			for j := i + 1; j < len(group); j++ {
 				a, b := group[i], group[j]
 				if a.Kind == Read && b.Kind == Read {
@@ -137,6 +148,75 @@ func dedupeIssues(issues []Issue) []Issue {
 		return out[i].LocDesc < out[j].LocDesc
 	})
 	return out
+}
+
+// selfPairable：元素折叠（".*"，slice/map 元素）以外的路径才可自配对。
+// 指针解引用 "~" 与结构体字段链允许：每实例新鲜/激活内规则会兜住 per-instance 对象。
+func selfPairable(field string) bool {
+	return !strings.Contains(field, "*")
+}
+
+// selfInstanceRace 检查一条写访问在"同一 spawn 指令的两个并发实例"上是否构成
+// 写-写竞态（M5 R9）。跳过条件与跨指令配对一致：每实例新鲜、激活内局部、
+// HB 覆盖、共同锁保护。
+func selfInstanceRace(a *Access, rt *Root, sites []*Site, funcSites map[*ssa.Function][]int,
+	res *resolver, hb *hbGraph, ct *callTree) (Issue, bool) {
+	for _, sa := range a.Sites {
+		for _, sb := range a.Sites {
+			if sa >= sb || !sameSpawnInstances(sites, sa, sb) {
+				continue
+			}
+			// 同激活初始化写：根 Alloc 就在本访问所在函数内、且先于本指令
+			// 执行（支配/同块在前），地址解析唯一——两个实例执行同一条写
+			// 指令时各自写的是本次激活新建的对象，即使对象随后逃逸也成立
+			// （逃逸影响的是"别的协程访问同一对象"，不是实例间初始化写）。
+			if al, ok := rt.Base.(*ssa.Alloc); ok && al.Parent() == a.Fn &&
+				singletonAddr(a, res) &&
+				(al.Block() == a.Instr.Block() || dominates(al.Block(), a.Instr.Block())) {
+				continue
+			}
+			if freshPerInstance(rt, spawnInstrOf(sites[sa]), funcSites, sites) {
+				continue
+			}
+			if activationLocalSkip(rt, a, a, sites, ct) {
+				continue
+			}
+			if hb != nil {
+				xa, xb := nodeKey(sa, a.Instr), nodeKey(sb, a.Instr)
+				if hb.reaches(xa, xb) || hb.reaches(xb, xa) {
+					continue
+				}
+			}
+			if protected(a.Must, a.Must, true) {
+				continue
+			}
+			conf := "high"
+			if len(a.Must) > 0 {
+				conf = "medium"
+			}
+			return Issue{
+				LocKey:     a.Loc.Key(),
+				LocDesc:    res.describe(a.Loc),
+				Confidence: conf,
+				Reason:     "同一 spawn 站点的多个并发实例写同一内存，无共同锁/同步",
+				A:          refOf(a, sa, sites),
+				B:          refOf(a, sb, sites),
+			}, true
+		}
+	}
+	return Issue{}, false
+}
+
+// singletonAddr：访问地址的根解析唯一（无 may-alias 并集），
+// 保证"同激活初始化写"规则不会把经 phi/参数混入的共享对象一并吞掉。
+func singletonAddr(a *Access, res *resolver) bool {
+	switch v := a.Instr.(type) {
+	case *ssa.Store:
+		return len(res.resolve(v.Addr)) == 1
+	case *ssa.UnOp:
+		return len(res.resolve(v.X)) == 1
+	}
+	return false
 }
 
 // initOnlyGlobals 返回"仅在全局初始化/init 中写入"的全局根集合。

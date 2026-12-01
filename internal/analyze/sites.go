@@ -151,20 +151,46 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 		}
 	}
 
-	// M2 循环展开 k=2：循环内 spawn 的站点再复制一份，模拟同一 go 语句在
-	// 多次迭代启动的多个实例（不同 goroutine，彼此无 HB）。
+	// M2 循环展开 k=2 + M5 R9 多实例传播：
+	// 一个站点是"多实例"当且仅当
+	//   ① spawn 指令位于语法循环内（同一 go 语句多次迭代启动）；或
+	//   ② spawn 指令所在函数可运行在某个多实例站点上——父协程的多个实例
+	//     可并发运行，其体内的同一条 go 语句因此也有多个并发实例
+	//     （嵌套 spawn：循环 → 外层协程 → 内层 go，内层不在语法循环里）。
+	// 每个多实例站点复制一份克隆站点，使"同一 go 语句不同实例"可配对。
 	orig := len(sites)
-	for i := 0; i < orig; i++ {
-		s := sites[i]
-		var spawnBlk *ssa.BasicBlock
-		if s.Go != nil {
-			spawnBlk = s.Go.Block()
-		} else if s.Call != nil {
-			spawnBlk = s.Call.Block()
-		}
-		if s.ID == 0 || spawnBlk == nil || !inLoop(spawnBlk) {
+	multi := make([]bool, orig)
+	spawnFn := make([]*ssa.Function, orig)
+	for i := 1; i < orig; i++ {
+		sp := spawnInstrOf(sites[i])
+		if sp == nil || sp.Block() == nil {
 			continue
 		}
+		spawnFn[i] = sp.Block().Parent()
+		if inLoop(sp.Block()) {
+			multi[i] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := 1; i < orig; i++ {
+			if multi[i] || spawnFn[i] == nil {
+				continue
+			}
+			for _, p := range out[spawnFn[i]] {
+				if p > 0 && p < orig && multi[p] {
+					multi[i] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	for i := 1; i < orig; i++ {
+		if !multi[i] {
+			continue
+		}
+		s := sites[i]
 		cl := &Site{ID: len(sites), Go: s.Go, Call: s.Call, Entry: s.Entry, Pos: s.Pos, CloneOf: s.ID, Group: s.Group}
 		sites = append(sites, cl)
 		for fn, ss := range out {
