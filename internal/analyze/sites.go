@@ -2,6 +2,7 @@ package analyze
 
 import (
 	"go/token"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -36,6 +37,63 @@ func errgroupGoCallee(c *ssa.CallCommon) (*ssa.Function, ssa.Value) {
 		return nil, nil // 扩展点：ants.Pool.Submit / conc.WaitGroup.Go 同构，可在此追加
 	}
 	return closureEntry(c.Args[1]), c.Args[0]
+}
+
+// afterFuncCallee 识别 time.AfterFunc(d, f)：回调在新 goroutine 中执行，
+// 等价于延迟的 go f()（M5 R10b）。Timer.Stop 不等待回调，无隐式完成边。
+func afterFuncCallee(c *ssa.CallCommon) *ssa.Function {
+	if c.IsInvoke() || len(c.Args) < 2 {
+		return nil
+	}
+	f := c.StaticCallee()
+	if f == nil || qualifiedName(f) != "time.AfterFunc" {
+		return nil
+	}
+	return closureEntry(c.Args[1])
+}
+
+// tRunCallee 识别 testing.T.Run/B.Run/F.Run(name, f)：仅当回调体内调用
+// t.Parallel() 时子测试才与父测试/其他子测试并发（M5 R10b）；否则 t.Run
+// 同步执行，走普通调用边（MakeClosure 逃逸传播已覆盖）。
+func tRunCallee(c *ssa.CallCommon) *ssa.Function {
+	if c.IsInvoke() || len(c.Args) < 2 {
+		return nil
+	}
+	f := c.StaticCallee()
+	if f == nil {
+		return nil
+	}
+	switch qualifiedName(f) {
+	case "testing.T.Run", "testing.B.Run", "testing.F.Run":
+	default:
+		return nil
+	}
+	entry := closureEntry(c.Args[2]) // 方法调用 Args[0]=接收者，[1]=name，[2]=f
+	if entry == nil || !callsParallel(entry) {
+		return nil
+	}
+	return entry
+}
+
+// callsParallel 判断函数体内是否直接调用 testing.*.Parallel。
+func callsParallel(fn *ssa.Function) bool {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			c, ok := in.(*ssa.Call)
+			if !ok || c.Call.IsInvoke() {
+				continue
+			}
+			f := c.Call.StaticCallee()
+			if f == nil {
+				continue
+			}
+			qn := qualifiedName(f)
+			if strings.HasPrefix(qn, "testing.") && strings.HasSuffix(qn, ".Parallel") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // buildSites 提取 goroutine 站点并沿静态调用边 + 闭包创建边传播，
@@ -80,6 +138,12 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 							break
 						}
 						newSite(nil, v, entry, fset.Position(v.Pos()), grp)
+					}
+					if entry := afterFuncCallee(&v.Call); entry != nil {
+						newSite(nil, v, entry, fset.Position(v.Pos()), "")
+					}
+					if entry := tRunCallee(&v.Call); entry != nil {
+						newSite(nil, v, entry, fset.Position(v.Pos()), "")
 					}
 				case *ssa.Defer:
 					if !v.Call.IsInvoke() {
