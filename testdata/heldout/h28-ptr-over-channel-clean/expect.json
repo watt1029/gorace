@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "对象经 channel 传递：生产者在 send 前写，消费者 recv 后读"
+}

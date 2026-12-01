@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "一个读者经 channel 受保护，另一个读者裸读"
+}

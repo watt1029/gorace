@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "单个外层协程内 spawn 两个内层协程写全局 g（非循环）"
+}

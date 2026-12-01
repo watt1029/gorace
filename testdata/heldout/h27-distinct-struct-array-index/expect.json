@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "写数组不同下标的字段 arr[i].f：不同内存位置"
+}

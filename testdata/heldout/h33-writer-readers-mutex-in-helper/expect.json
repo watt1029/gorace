@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "锁在辅助方法内：inc/get 各自持 s.mu 访问 map"
+}

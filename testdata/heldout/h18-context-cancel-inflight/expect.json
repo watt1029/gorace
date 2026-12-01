@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "context 取消不与在途写建立 HB；cancel 后立即读 x 是竞态"
+}

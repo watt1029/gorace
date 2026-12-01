@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "内核 26 变体：sink 改为原子操作，仅保留“闭包直调写 t.n → spawn 后读 t.n”"
+}

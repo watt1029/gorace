@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "内核 27 变体：sink 改为原子操作，仅保留“循环内 spawn 被调函数局部 t”"
+}

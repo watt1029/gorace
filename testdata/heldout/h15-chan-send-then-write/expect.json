@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "写在 send 之后、读在 recv 之后：send→recv 边不能覆盖该写"
+}

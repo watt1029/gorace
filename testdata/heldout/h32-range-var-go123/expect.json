@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "Go 1.22+ 每次迭代独立的 range 变量，子协程写 results[i] 不同下标"
+}

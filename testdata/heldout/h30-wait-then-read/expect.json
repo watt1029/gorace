@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "单写者 wg.Done，主协程 Wait 后读（Done→Wait HB）"
+}

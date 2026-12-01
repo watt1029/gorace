@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "写发生在方法体内（通过接收者），4 个 goroutine 调用 c.Inc()"
+}
