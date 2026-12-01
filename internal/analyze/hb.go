@@ -126,7 +126,40 @@ func instrBefore(x, y ssa.Instruction, order map[ssa.Instruction]int) bool {
 			return true
 		}
 	}
+	// M5 R5：分支内的写不支配汇聚块，但只要 x 不在任何环上（每次激活
+	// 至多执行一次）且 y 从 x 可达，则 x 的任何一次执行必然先于 y：
+	// 若 y 能先于 x，则 y→x 可达，与 x→y 构成经过 x 的环，和
+	// !inLoop(x) 矛盾。由此覆盖 if/else 分支写 → 汇聚块后的 spawn。
+	if !inLoop(x.Block()) && blockReaches(x.Block(), y.Block()) {
+		return true
+	}
 	return false
+}
+
+// reachCache 缓存每个块的后继可达集（SSA 块指针在单次构建内稳定）。
+var reachCache = map[*ssa.BasicBlock]map[*ssa.BasicBlock]bool{}
+
+func blockReaches(from, to *ssa.BasicBlock) bool {
+	if from == to {
+		return true
+	}
+	set, ok := reachCache[from]
+	if !ok {
+		set = map[*ssa.BasicBlock]bool{}
+		stack := []*ssa.BasicBlock{from}
+		for len(stack) > 0 {
+			b := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, s := range b.Succs {
+				if !set[s] {
+					set[s] = true
+					stack = append(stack, s)
+				}
+			}
+		}
+		reachCache[from] = set
+	}
+	return set[to]
 }
 
 func closureEntry(v ssa.Value) *ssa.Function {
