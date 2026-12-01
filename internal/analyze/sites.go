@@ -130,6 +130,8 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 				case *ssa.Call:
 					if !v.Call.IsInvoke() {
 						addEdge(fn, v.Call.StaticCallee())
+					} else if f := res.invokeCallee[&v.Call]; f != nil {
+						addEdge(fn, f) // M5 R10c：单实现去虚化
 					}
 					if entry, recv := errgroupGoCallee(&v.Call); entry != nil {
 						grp := ""
@@ -148,6 +150,8 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 				case *ssa.Defer:
 					if !v.Call.IsInvoke() {
 						addEdge(fn, v.Call.StaticCallee())
+					} else if f := res.invokeCallee[&v.Call]; f != nil {
+						addEdge(fn, f)
 					}
 				case *ssa.MakeClosure:
 					if cf, ok := v.Fn.(*ssa.Function); ok {
@@ -161,6 +165,8 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 					var entry *ssa.Function
 					if !v.Call.IsInvoke() {
 						entry = v.Call.StaticCallee()
+					} else {
+						entry = res.invokeCallee[&v.Call]
 					}
 					if entry == nil {
 						if mc, ok := v.Call.Value.(*ssa.MakeClosure); ok {

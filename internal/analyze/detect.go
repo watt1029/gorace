@@ -27,7 +27,7 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 
 	skippedFresh := 0
 	skippedAct := 0
-	ct := newCallTree()
+	ct := newCallTree(res.invokeCallee)
 
 	var issues []Issue
 	for rt, group := range byRoot {

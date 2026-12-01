@@ -77,7 +77,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 		}
 	}
 
-	res := newResolver(prog.Fset, funcs)
+	res := newResolver(prog.Fset, funcs, buildInvokeTargets(prog, funcs))
 	sites, funcSites := buildSites(prog.Fset, res, funcs)
 	markRootSites(res, funcSites, sites)
 	idx := buildSyncIndex(prog.Fset, res, funcs)
@@ -97,7 +97,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 		a.Must = eff
 	}
 
-	hb := buildHB(accesses, idx.events, funcSites, sites)
+	hb := buildHB(accesses, idx.events, funcSites, sites, res.invokeCallee)
 	issues := detect(accesses, sites, funcSites, res, cfg, hb)
 
 	stats := map[string]int{

@@ -174,9 +174,12 @@ func closureEntry(v ssa.Value) *ssa.Function {
 // （闭包）发起的动态调用，若函数值可静态解析为某个已知闭包，则返回它。
 // 这让"replyFunc() 这类本地闭包直调"也参与站内跨函数调用边，避免因闭包
 // 调用边界缺失而把"闭包内写 → spawn 后子协程读"误判成无序。
-func callCallee(c *ssa.CallCommon) *ssa.Function {
-	if c == nil || c.IsInvoke() {
+func callCallee(c *ssa.CallCommon, invoke map[*ssa.CallCommon]*ssa.Function) *ssa.Function {
+	if c == nil {
 		return nil
+	}
+	if c.IsInvoke() {
+		return invoke[c] // M5 R10c：单实现去虚化
 	}
 	if f := c.StaticCallee(); f != nil {
 		return f
@@ -191,7 +194,7 @@ type callSiteRec struct {
 }
 
 // collectCallSites 汇总站点上下文中的调用点（用于站内跨函数/入口传递边）。
-func collectCallSites(funcSites map[*ssa.Function][]int) map[*ssa.Function][]callSiteRec {
+func collectCallSites(funcSites map[*ssa.Function][]int, invoke map[*ssa.CallCommon]*ssa.Function) map[*ssa.Function][]callSiteRec {
 	out := map[*ssa.Function][]callSiteRec{}
 	for fn, ss := range funcSites {
 		for _, b := range fn.Blocks {
@@ -200,7 +203,7 @@ func collectCallSites(funcSites map[*ssa.Function][]int) map[*ssa.Function][]cal
 				if !ok {
 					continue
 				}
-				callee := callCallee(&c.Call)
+				callee := callCallee(&c.Call, invoke)
 				if callee == nil {
 					continue
 				}
@@ -213,7 +216,7 @@ func collectCallSites(funcSites map[*ssa.Function][]int) map[*ssa.Function][]cal
 	return out
 }
 
-func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site) *hbGraph {
+func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site, invoke map[*ssa.CallCommon]*ssa.Function) *hbGraph {
 	g := newHBGraph()
 	siteFn := map[int]map[*ssa.Function][]ssa.Instruction{}
 
@@ -279,7 +282,7 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
-	byCallee := collectCallSites(funcSites)
+	byCallee := collectCallSites(funcSites, invoke)
 
 	// 指令 → 访问表（R4 每迭代新鲜度判定用）。
 	accByInstr := map[ssa.Instruction][]*Access{}

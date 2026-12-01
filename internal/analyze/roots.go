@@ -20,16 +20,19 @@ type resolver struct {
 	rootCache  map[ssa.Value]*Root
 	roots      map[ssa.Value][]Loc
 	visiting   map[ssa.Value]bool
+	// invokeCallee：单实现去虚化结果（M5 R10c，run.go 注入）。
+	invokeCallee map[*ssa.CallCommon]*ssa.Function
 }
 
-func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool) *resolver {
+func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*ssa.CallCommon]*ssa.Function) *resolver {
 	r := &resolver{
-		fset:       fset,
-		paramBinds: map[*ssa.Parameter][]ssa.Value{},
-		freeBinds:  map[*ssa.FreeVar][]ssa.Value{},
-		rootCache:  map[ssa.Value]*Root{},
-		roots:      map[ssa.Value][]Loc{},
-		visiting:   map[ssa.Value]bool{},
+		fset:         fset,
+		paramBinds:   map[*ssa.Parameter][]ssa.Value{},
+		freeBinds:    map[*ssa.FreeVar][]ssa.Value{},
+		rootCache:    map[ssa.Value]*Root{},
+		roots:        map[ssa.Value][]Loc{},
+		visiting:     map[ssa.Value]bool{},
+		invokeCallee: invoke,
 	}
 	for fn := range funcs {
 		for _, b := range fn.Blocks {
@@ -58,7 +61,19 @@ func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool) *resolver {
 
 func (r *resolver) bindCall(c *ssa.CallCommon) {
 	if c.IsInvoke() {
-		return // 接口动态分发：M1 不解析（tainted，设计盲区 B2）
+		// M5 R10c：去虚化成功的接口调用——接收者绑定到接口值本身
+		// （resolve 经 MakeInterface 透明到达具体对象），其余实参顺移。
+		f := r.invokeCallee[c]
+		if f == nil || len(f.Params) == 0 {
+			return
+		}
+		r.paramBinds[f.Params[0]] = append(r.paramBinds[f.Params[0]], c.Value)
+		for i, p := range f.Params[1:] {
+			if i < len(c.Args) {
+				r.paramBinds[p] = append(r.paramBinds[p], c.Args[i])
+			}
+		}
+		return
 	}
 	f := c.StaticCallee()
 	if f == nil {
