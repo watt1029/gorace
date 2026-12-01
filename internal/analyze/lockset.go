@@ -124,6 +124,7 @@ func analyzeFuncLocks(fn *ssa.Function, idx *syncIndex, summaries map[*ssa.Funct
 	in := map[*ssa.BasicBlock]LockSet{}
 	out := map[*ssa.BasicBlock]LockSet{}
 	mustAt := map[ssa.Instruction]LockSet{}
+	acquired := map[string]bool{} // 本函数内获取过的锁（defer 出口摘要用）
 
 	transfer := func(b *ssa.BasicBlock, start LockSet, record bool) (LockSet, map[string]bool) {
 		cur := start.clone()
@@ -136,6 +137,7 @@ func analyzeFuncLocks(fn *ssa.Function, idx *syncIndex, summaries map[*ssa.Funct
 				for _, lk := range op.locks {
 					if op.isLock {
 						cur[lk] = op.mode
+						acquired[lk] = true
 					} else {
 						if _, held := cur[lk]; !held {
 							removed[lk] = true
@@ -211,6 +213,14 @@ func analyzeFuncLocks(fn *ssa.Function, idx *syncIndex, summaries map[*ssa.Funct
 			_, isExit = b.Instrs[len(b.Instrs)-1].(*ssa.Return)
 		}
 		if isExit {
+			// M5 R1：defer 的 Unlock 在函数退出时执行——出口持有集中去掉
+			// 这些锁；若锁并非本函数获取（来自调用方），计入 removed 摘要。
+			for _, lk := range idx.deferUnlocks[fn] {
+				delete(o, lk)
+				if !acquired[lk] {
+					removed[lk] = true
+				}
+			}
 			if first {
 				added = o
 				first = false

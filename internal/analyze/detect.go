@@ -3,6 +3,7 @@ package analyze
 import (
 	"fmt"
 	"go/types"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -97,7 +98,45 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 	}
 	_ = skippedFresh
 	_ = skippedAct
-	return issues
+	return dedupeIssues(issues)
+}
+
+// dedupeIssues 按源码配对去重（M5 R7）：同一对 (A 位置+读写, B 位置+读写)
+// 只报一条。同一指令可能经别名解析落到多个抽象根（gomock 生成代码里
+// 每个 &Mock{} 字面量一个根），按根去重会把同一行重复报几十次。
+// 保留置信度更高的一条；输出按位置排序保证确定性。
+func dedupeIssues(issues []Issue) []Issue {
+	key := func(iss Issue) [2]string {
+		a := iss.A.Pos + "|" + iss.A.Kind
+		b := iss.B.Pos + "|" + iss.B.Kind
+		if a > b {
+			a, b = b, a
+		}
+		return [2]string{a, b}
+	}
+	seen := map[[2]string]int{}
+	out := make([]Issue, 0, len(issues))
+	for _, iss := range issues {
+		k := key(iss)
+		if i, ok := seen[k]; ok {
+			if out[i].Confidence != "high" && iss.Confidence == "high" {
+				out[i] = iss
+			}
+			continue
+		}
+		seen[k] = len(out)
+		out = append(out, iss)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].A.Pos != out[j].A.Pos {
+			return out[i].A.Pos < out[j].A.Pos
+		}
+		if out[i].B.Pos != out[j].B.Pos {
+			return out[i].B.Pos < out[j].B.Pos
+		}
+		return out[i].LocDesc < out[j].LocDesc
+	})
+	return out
 }
 
 // initOnlyGlobals 返回"仅在全局初始化/init 中写入"的全局根集合。
@@ -227,14 +266,17 @@ func inLoop(b *ssa.BasicBlock) bool {
 }
 
 // protected 判断共同锁是否足以保护该访问对：
-// 含写访问时仅 Exclusive 持有的共同锁有效；读-读对 Shared 也有效。
+// 同一把锁（同键）即互斥临界区——含写访问时只要有一方 Exclusive 持有
+// （Lock vs RLock 也互斥），双方都 Shared 且有写才不构成保护；
+// 读-读对任意共同持有都有效（M5 R2：原规则要求双方 Exclusive，
+// 把"写者 Lock + 读者 RLock"的正确同步误判为无保护）。
 func protected(a, b LockSet, hasWrite bool) bool {
 	for k, ma := range a {
 		if mb, ok := b[k]; ok {
 			if !hasWrite {
 				return true
 			}
-			if ma == Exclusive && mb == Exclusive {
+			if ma == Exclusive || mb == Exclusive {
 				return true
 			}
 		}

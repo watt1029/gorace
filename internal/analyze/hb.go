@@ -313,25 +313,30 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
-	// 包级 init（含全局变量初始化）在 main 之前完成：init 的所有事件 → main 的所有事件。
-	// 缺这条边时，"init 里写全局配置 / 子 goroutine 读"会被误报成竞态（真实仓库高频）。
+	// 包级 init（含全局变量初始化）先于一切运行期代码完成（M5 R3）：
+	// init 的所有节点 → 站点 0 入口，站点 0 入口 → 站点 0 的全部非 init 节点。
+	// 入口再经 spawn 入口传递边（§3）到达所有子站点，因此 init 写 → 任何
+	// goroutine 读都有 HB。旧实现只连 name=="main" 的指令节点，测试包
+	// （无 main）与闭包/子协程函数全部漏连，是真实仓库高频误报源。
 	if fns, ok := siteFn[0]; ok {
-		var mainNodes, initNodes []string
+		initNodes := map[string]bool{}
 		for fn := range fns {
-			switch name := fn.Name(); {
-			case name == "main":
+			if strings.HasPrefix(fn.Name(), "init") {
 				for _, in := range fns[fn] {
-					mainNodes = append(mainNodes, nodeKey(0, in))
-				}
-			case strings.HasPrefix(name, "init"):
-				for _, in := range fns[fn] {
-					initNodes = append(initNodes, nodeKey(0, in))
+					initNodes[nodeKey(0, in)] = true
 				}
 			}
 		}
-		for _, a := range initNodes {
-			for _, b := range mainNodes {
-				g.addEdge(a, b)
+		if len(initNodes) > 0 {
+			entry := entryKey(0)
+			g.register(entry)
+			for _, n := range g.siteNodes(0) {
+				if n != entry && !initNodes[n] {
+					g.addEdge(entry, n)
+				}
+			}
+			for n := range initNodes {
+				g.addEdge(n, entry)
 			}
 		}
 	}
@@ -431,12 +436,31 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
+	// eventSourceNodes：事件在 HB 图中的源节点。普通事件即其指令节点；
+	// defer 事件（M5 R1）实际执行在函数退出时，该函数本次激活内的所有
+	// 指令都先于它，因此以函数在该站点的全部节点为源。
+	eventSourceNodes := func(e *SyncEvent, s int) []string {
+		if !e.Deferred {
+			return []string{nodeKey(s, e.Instr)}
+		}
+		var out []string
+		for _, in := range siteFn[s][e.Fn] {
+			out = append(out, nodeKey(s, in))
+		}
+		return out
+	}
+
 	for obj, ds := range dones {
 		for _, d := range ds {
 			for _, w := range waits[obj] {
 				for _, sd := range funcSites[d.Fn] {
 					for _, sw := range funcSites[w.Fn] {
-						g.addEdge(nodeKey(sd, d.Instr), nodeKey(sw, w.Instr))
+						wkey := nodeKey(sw, w.Instr)
+						for _, src := range eventSourceNodes(d, sd) {
+							if src != wkey {
+								g.addEdge(src, wkey)
+							}
+						}
 					}
 				}
 			}
@@ -480,7 +504,12 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		for _, r := range recvs[obj] {
 			for _, sc := range funcSites[cs[0].Fn] {
 				for _, sr := range funcSites[r.Fn] {
-					g.addEdge(nodeKey(sc, cs[0].Instr), nodeKey(sr, r.Instr))
+					rkey := nodeKey(sr, r.Instr)
+					for _, src := range eventSourceNodes(cs[0], sc) {
+						if src != rkey {
+							g.addEdge(src, rkey)
+						}
+					}
 				}
 			}
 		}
