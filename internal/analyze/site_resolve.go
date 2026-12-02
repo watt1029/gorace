@@ -1,7 +1,9 @@
 package analyze
 
 import (
+	"fmt"
 	"go/token"
+	"os"
 	"strconv"
 
 	"golang.org/x/tools/go/ssa"
@@ -341,16 +343,35 @@ func siteDisjoint(a, b *Access, sa, sb int, sr *siteResolver) bool {
 			return false
 		}
 	}
+	// 只比较根对象身份（创建站点实例），忽略字段路径：同一实例的整体访问
+	// 与字段访问重叠（fieldsOverlap），不是不同对象。
 	set := map[string]bool{}
 	for _, k := range ra {
-		set[k] = true
+		set[rootIdentity(k)] = true
 	}
 	for _, k := range rb {
-		if set[k] {
+		if set[rootIdentity(k)] {
 			return false
 		}
 	}
+	if os.Getenv("GORACE_DEBUG_SD") != "" {
+		fmt.Fprintf(os.Stderr, "SD suppress %s | %s\n  ra=%v\n  rb=%v\n", a.Pos, b.Pos, ra, rb)
+	}
 	return true
+}
+
+// rootIdentity 截取键中"posID@创建站点"部分，去掉其后的字段路径（.N/.* /~）。
+func rootIdentity(k string) string {
+	for i := 0; i < len(k); i++ {
+		if k[i] == '@' {
+			j := i + 1
+			for j < len(k) && k[j] >= '0' && k[j] <= '9' {
+				j++
+			}
+			return k[:j]
+		}
+	}
+	return k
 }
 
 func containsAt(k string) bool {
