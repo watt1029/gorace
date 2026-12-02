@@ -1,9 +1,7 @@
 package analyze
 
 import (
-	"fmt"
 	"go/token"
-	"os"
 	"strconv"
 
 	"golang.org/x/tools/go/ssa"
@@ -353,9 +351,6 @@ func siteDisjoint(a, b *Access, sa, sb int, sr *siteResolver) bool {
 		if set[rootIdentity(k)] {
 			return false
 		}
-	}
-	if os.Getenv("GORACE_DEBUG_SD") != "" {
-		fmt.Fprintf(os.Stderr, "SD suppress %s | %s\n  ra=%v\n  rb=%v\n", a.Pos, b.Pos, ra, rb)
 	}
 	return true
 }
