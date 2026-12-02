@@ -213,17 +213,21 @@ func closureEntry(v ssa.Value) *ssa.Function {
 // （闭包）发起的动态调用，若函数值可静态解析为某个已知闭包，则返回它。
 // 这让"replyFunc() 这类本地闭包直调"也参与站内跨函数调用边，避免因闭包
 // 调用边界缺失而把"闭包内写 → spawn 后子协程读"误判成无序。
-func callCallee(c *ssa.CallCommon, invoke map[*ssa.CallCommon]*ssa.Function) *ssa.Function {
+// callCallees 解析一次调用的全部候选目标（M8-A：多实现 invoke 返回 may 集）。
+func callCallees(c *ssa.CallCommon, invoke map[*ssa.CallCommon][]*ssa.Function) []*ssa.Function {
 	if c == nil {
 		return nil
 	}
 	if c.IsInvoke() {
-		return invoke[c] // M5 R10c：单实现去虚化
+		return invoke[c] // M5 R10c 去虚化；M8-A 多实现
 	}
 	if f := c.StaticCallee(); f != nil {
-		return f
+		return []*ssa.Function{f}
 	}
-	return closureEntry(c.Value)
+	if f := closureEntry(c.Value); f != nil {
+		return []*ssa.Function{f}
+	}
+	return nil
 }
 
 // callSiteRec 记录"某被调函数在某个站点的一次调用点"。
@@ -233,7 +237,7 @@ type callSiteRec struct {
 }
 
 // collectCallSites 汇总站点上下文中的调用点（用于站内跨函数/入口传递边）。
-func collectCallSites(funcSites map[*ssa.Function][]int, invoke map[*ssa.CallCommon]*ssa.Function) map[*ssa.Function][]callSiteRec {
+func collectCallSites(funcSites map[*ssa.Function][]int, invoke map[*ssa.CallCommon][]*ssa.Function) map[*ssa.Function][]callSiteRec {
 	out := map[*ssa.Function][]callSiteRec{}
 	for fn, ss := range funcSites {
 		for _, b := range fn.Blocks {
@@ -242,12 +246,10 @@ func collectCallSites(funcSites map[*ssa.Function][]int, invoke map[*ssa.CallCom
 				if !ok {
 					continue
 				}
-				callee := callCallee(&c.Call, invoke)
-				if callee == nil {
-					continue
-				}
-				for _, s := range ss {
-					out[callee] = append(out[callee], callSiteRec{s, in})
+				for _, callee := range callCallees(&c.Call, invoke) {
+					for _, s := range ss {
+						out[callee] = append(out[callee], callSiteRec{s, in})
+					}
 				}
 			}
 		}
@@ -255,7 +257,7 @@ func collectCallSites(funcSites map[*ssa.Function][]int, invoke map[*ssa.CallCom
 	return out
 }
 
-func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site, invoke map[*ssa.CallCommon]*ssa.Function) *hbGraph {
+func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site, invoke map[*ssa.CallCommon][]*ssa.Function) *hbGraph {
 	g := newHBGraph()
 	siteFn := map[int]map[*ssa.Function][]ssa.Instruction{}
 

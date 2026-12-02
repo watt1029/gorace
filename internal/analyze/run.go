@@ -77,7 +77,20 @@ func Run(dir string, cfg Config) (*Result, error) {
 		}
 	}
 
-	res := newResolver(prog.Fset, funcs, buildInvokeTargets(prog, funcs))
+	// M8-A：多实现去虚化分两层——
+	// 完整 may 目标集（invokeMulti）只作调用图完备性基础设施，供 M8-B
+	// 二进制隔离/站点标签身份解析；精度流水线（站点传播/对象身份/锁集/
+	// HB/新鲜度）仍用单目标解析。多目标 union 进精度流水线会撑爆根解析
+	// 与 HB 节点（gost 实测 OOM / 44380 节点超 30000 闸门致调用边丢失），
+	// 且设计文档规定多实现接口属 tainted 盲区，宁漏勿错。
+	invokeMulti := buildInvokeTargets(prog, funcs)
+	invokeSingle := map[*ssa.CallCommon][]*ssa.Function{}
+	for c, fs := range invokeMulti {
+		if len(fs) == 1 {
+			invokeSingle[c] = fs
+		}
+	}
+	res := newResolver(prog.Fset, funcs, invokeSingle)
 	sites, funcSites := buildSites(prog.Fset, res, funcs)
 	markRootSites(res, funcSites, sites)
 	idx := buildSyncIndex(prog.Fset, res, funcs)

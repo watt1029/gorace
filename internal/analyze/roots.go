@@ -21,8 +21,8 @@ type resolver struct {
 	rootCache  map[ssa.Value]*Root
 	roots      map[ssa.Value][]Loc
 	visiting   map[ssa.Value]bool
-	// invokeCallee：单实现去虚化结果（M5 R10c，run.go 注入）。
-	invokeCallee map[*ssa.CallCommon]*ssa.Function
+	// invokeCallee：去虚化结果（M5 R10c 单实现；M8-A 多实现 may 集，run.go 注入）。
+	invokeCallee map[*ssa.CallCommon][]*ssa.Function
 	// M5：经内存（结构体字段/全局）中转的闭包调用解析。
 	allFuncs   map[*ssa.Function]bool
 	storeIdx   map[string][]*ssa.Function // Loc.Key → 存入该位置的闭包函数
@@ -34,7 +34,7 @@ type resolver struct {
 	mapStores map[string][]ssa.Value // map Loc.Key → 存入的值
 }
 
-func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*ssa.CallCommon]*ssa.Function) *resolver {
+func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*ssa.CallCommon][]*ssa.Function) *resolver {
 	r := &resolver{
 		fset:         fset,
 		paramBinds:   map[*ssa.Parameter][]ssa.Value{},
@@ -78,14 +78,16 @@ func (r *resolver) bindCall(c *ssa.CallCommon) {
 	if c.IsInvoke() {
 		// M5 R10c：去虚化成功的接口调用——接收者绑定到接口值本身
 		// （resolve 经 MakeInterface 透明到达具体对象），其余实参顺移。
-		f := r.invokeCallee[c]
-		if f == nil || len(f.Params) == 0 {
-			return
-		}
-		r.paramBinds[f.Params[0]] = append(r.paramBinds[f.Params[0]], c.Value)
-		for i, p := range f.Params[1:] {
-			if i < len(c.Args) {
-				r.paramBinds[p] = append(r.paramBinds[p], c.Args[i])
+		// M8-A：多实现时绑定到全部候选（may union，与 paramBinds 语义一致）。
+		for _, f := range r.invokeCallee[c] {
+			if len(f.Params) == 0 {
+				continue
+			}
+			r.paramBinds[f.Params[0]] = append(r.paramBinds[f.Params[0]], c.Value)
+			for i, p := range f.Params[1:] {
+				if i < len(c.Args) {
+					r.paramBinds[p] = append(r.paramBinds[p], c.Args[i])
+				}
 			}
 		}
 		return
