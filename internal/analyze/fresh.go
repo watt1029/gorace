@@ -336,7 +336,15 @@ func activationLocalSkip(rt *Root, a, b *Access, sites []*Site, ct *callTree) bo
 		return false
 	}
 	f := al.Parent()
-	if f == nil || escapesInstance(al) {
+	if f == nil {
+		return false
+	}
+	// M6 R6-a：两条访问都直接写在 F 自身体内（a.Fn==b.Fn==F）时，它们各自
+	// 运行在 F 的一次独立激活里，触碰的是该次激活自己的局部实例——即便该
+	// 局部量逃逸到共享存储，逃逸别名上的访问是另一条指令/另一个函数，构成
+	// 别的配对。因此"同函数直接访问 + 不同站点"无需逃逸豁免即可判不同对象。
+	sameFDirect := a.Fn == f && b.Fn == f
+	if !sameFDirect && escapesInstance(al) {
 		return false
 	}
 	for _, s := range a.Sites {
