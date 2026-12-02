@@ -377,3 +377,89 @@ func containsAt(k string) bool {
 	}
 	return false
 }
+
+// rootBindingSites（M7 R6-e）计算根对象 rt 能到达函数 f 的运行站点集合：
+//   - f 作为 spawn 入口的站点（go f(rt) 把 rt 传入新协程）；
+//   - 把 rt（或其别名）作为实参绑定到 f 形参的调用方 cb.caller 的运行站点
+//     （同步调用传播调用方站点；经中间函数转手时 funcSites 已传递包含）。
+//
+// 这是 rt 在 f 内"可能存活"的站点上界。判定配对时把访问站点限制到该集合，
+// 即可剔除"库函数被多个测试站点调用、但某个具体对象只由其中一个测试传入"
+// 造成的跨激活假共享（ginkgo 构造器根 FP）。健全性：集合覆盖了 rt 到达 f 的
+// 全部途径（同步绑定 + spawn），限制不会丢掉 rt 真正被访问的站点；全局对象
+// 不经形参绑定、其访问站点不被该护栏限制（rootBindingSites 仅对 Alloc 根生效）。
+func (sr *siteResolver) rootBindingSites(rt *Root, f *ssa.Function) map[int]bool {
+	set := map[int]bool{}
+	if f == nil {
+		return set
+	}
+	for _, s := range sr.sites {
+		if s.Entry == f {
+			set[s.ID] = true
+		}
+	}
+	// rt 在 f 内创建（f 是创建者）或经自由变量捕获 → rt 在 f 自身站点存活。
+	if al, ok := rt.Base.(*ssa.Alloc); ok && al.Parent() == f {
+		for _, s := range sr.funcSites[f] {
+			set[s] = true
+		}
+	}
+	for _, fv := range f.FreeVars {
+		if sr.argMatchesRoot(fv, rt) {
+			for _, s := range sr.funcSites[f] {
+				set[s] = true
+			}
+			break
+		}
+	}
+	for _, p := range f.Params {
+		for _, cb := range sr.paramCtx[p] {
+			if sr.argMatchesRoot(cb.arg, rt) {
+				for _, s := range sr.funcSites[cb.caller] {
+					set[s] = true
+				}
+			}
+		}
+	}
+	return set
+}
+
+// argMatchesRoot 判断实参 v 解析出的根是否包含 rt（按根 ID 匹配）。
+func (sr *siteResolver) argMatchesRoot(v ssa.Value, rt *Root) bool {
+	if v == nil || rt == nil {
+		return false
+	}
+	for _, l := range sr.res.resolve(v) {
+		if l.Root != nil && l.Root.ID == rt.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// bindingSiteDisjoint 把两条访问的站点限制到 rt 各自到达 a.Fn/b.Fn 的存活
+// 站点集合后，若不再存在并行站点对，则抑制（跨激活假共享）。仅对 Alloc 根
+// 生效；任一侧限制后为空说明该根在该函数的那些站点上根本不存活。
+func bindingSiteDisjoint(rt *Root, a, b *Access, sr *siteResolver) bool {
+	if rt == nil || rt.Base == nil {
+		return false
+	}
+	if _, ok := rt.Base.(*ssa.Alloc); !ok {
+		return false
+	}
+	as := sr.rootBindingSites(rt, a.Fn)
+	bs := sr.rootBindingSites(rt, b.Fn)
+	var ra, rb []int
+	for _, s := range a.Sites {
+		if as[s] {
+			ra = append(ra, s)
+		}
+	}
+	for _, s := range b.Sites {
+		if bs[s] {
+			rb = append(rb, s)
+		}
+	}
+	_, _, parallel := distinctSites(ra, rb)
+	return !parallel
+}
