@@ -66,10 +66,15 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 				if c == nil {
 					continue
 				}
-				var f *ssa.Function
 				if c.IsInvoke() {
-					f = res.invokeCallee[c] // M5 R10c
-				} else if f = c.StaticCallee(); f == nil {
+					// M5 R10c 去虚化；M8-A 多实现：全部候选都记调用点
+					for _, f := range res.invokeCallee[c] {
+						callSites[f] = append(callSites[f], instr)
+					}
+					continue
+				}
+				f := c.StaticCallee()
+				if f == nil {
 					f = res.storedCallee(c.Value) // M5：经字段中转的闭包调用
 				}
 				if f != nil {
