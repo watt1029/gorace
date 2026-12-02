@@ -88,6 +88,13 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 					skippedAct++
 					continue
 				}
+				// M7 R6-e：绑定站点限制——把访问站点限制到根对象实际能到达
+				// 该函数的存活站点（绑定调用方站点 + spawn 站点），剔除库函数
+				// 被多测试调用但具体对象只由单个测试传入的跨激活假共享。
+				if bindingSiteDisjoint(rt, a, b, sr) {
+					skippedAct++
+					continue
+				}
 				// 所有站点组合都被 HB 覆盖才排除；任一组合无 HB 关系即保留候选
 				if hbCovers(a, b, hb) {
 					continue
