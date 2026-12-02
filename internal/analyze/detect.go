@@ -28,6 +28,7 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 	skippedFresh := 0
 	skippedAct := 0
 	ct := newCallTree(res.invokeCallee)
+	sr := newSiteResolver(res, funcSites, sites)
 
 	var issues []Issue
 	for rt, group := range byRoot {
@@ -77,6 +78,13 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 				// 两个访问又都不来自 F 内部 spawn 的子协程 → 二者同在该次调用
 				// 的本线程上，程序顺序必然串行（或分属两次不同激活 = 两个对象）。
 				if activationLocalSkip(rt, a, b, sites, ct) {
+					skippedAct++
+					continue
+				}
+				// M6 R6-b：站点上下文对象身份护栏——两条访问在各自站点解析到
+				// 不相交的具体对象实例（不同测试/不同调用各自 new 的对象）→
+				// 必然不是同一内存，抑制跨激活假共享。
+				if siteDisjoint(a, b, sa, sb, sr) {
 					skippedAct++
 					continue
 				}
