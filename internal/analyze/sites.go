@@ -130,8 +130,10 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 				case *ssa.Call:
 					if !v.Call.IsInvoke() {
 						addEdge(fn, v.Call.StaticCallee())
-					} else if f := res.invokeCallee[&v.Call]; f != nil {
-						addEdge(fn, f) // M5 R10c：单实现去虚化
+					} else {
+						for _, f := range res.invokeCallee[&v.Call] {
+							addEdge(fn, f) // M5 R10c 去虚化；M8-A 多实现
+						}
 					}
 					if entry, recv := errgroupGoCallee(&v.Call); entry != nil {
 						grp := ""
@@ -150,8 +152,10 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 				case *ssa.Defer:
 					if !v.Call.IsInvoke() {
 						addEdge(fn, v.Call.StaticCallee())
-					} else if f := res.invokeCallee[&v.Call]; f != nil {
-						addEdge(fn, f)
+					} else {
+						for _, f := range res.invokeCallee[&v.Call] {
+							addEdge(fn, f)
+						}
 					}
 				case *ssa.MakeClosure:
 					if cf, ok := v.Fn.(*ssa.Function); ok {
@@ -165,8 +169,8 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 					var entry *ssa.Function
 					if !v.Call.IsInvoke() {
 						entry = v.Call.StaticCallee()
-					} else {
-						entry = res.invokeCallee[&v.Call]
+					} else if fs := res.invokeCallee[&v.Call]; len(fs) == 1 {
+						entry = fs[0]
 					}
 					if entry == nil {
 						if mc, ok := v.Call.Value.(*ssa.MakeClosure); ok {
@@ -174,7 +178,7 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 						}
 					}
 					if entry == nil {
-						continue // 动态 spawn 仍为盲区（DC-2）
+						continue // 动态 spawn / 多实现 invoke 仍为盲区（DC-2）
 					}
 					newSite(v, nil, entry, fset.Position(v.Pos()), "")
 				}
@@ -275,3 +279,4 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 
 	return sites, out
 }
+
