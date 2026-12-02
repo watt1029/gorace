@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "RWMutex：读者 RLock/defer RUnlock，写者 Lock/defer Unlock"
+}

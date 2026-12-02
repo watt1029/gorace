@@ -2,6 +2,7 @@ package analyze
 
 import (
 	"go/token"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -38,6 +39,63 @@ func errgroupGoCallee(c *ssa.CallCommon) (*ssa.Function, ssa.Value) {
 	return closureEntry(c.Args[1]), c.Args[0]
 }
 
+// afterFuncCallee 识别 time.AfterFunc(d, f)：回调在新 goroutine 中执行，
+// 等价于延迟的 go f()（M5 R10b）。Timer.Stop 不等待回调，无隐式完成边。
+func afterFuncCallee(c *ssa.CallCommon) *ssa.Function {
+	if c.IsInvoke() || len(c.Args) < 2 {
+		return nil
+	}
+	f := c.StaticCallee()
+	if f == nil || qualifiedName(f) != "time.AfterFunc" {
+		return nil
+	}
+	return closureEntry(c.Args[1])
+}
+
+// tRunCallee 识别 testing.T.Run/B.Run/F.Run(name, f)：仅当回调体内调用
+// t.Parallel() 时子测试才与父测试/其他子测试并发（M5 R10b）；否则 t.Run
+// 同步执行，走普通调用边（MakeClosure 逃逸传播已覆盖）。
+func tRunCallee(c *ssa.CallCommon) *ssa.Function {
+	if c.IsInvoke() || len(c.Args) < 2 {
+		return nil
+	}
+	f := c.StaticCallee()
+	if f == nil {
+		return nil
+	}
+	switch qualifiedName(f) {
+	case "testing.T.Run", "testing.B.Run", "testing.F.Run":
+	default:
+		return nil
+	}
+	entry := closureEntry(c.Args[2]) // 方法调用 Args[0]=接收者，[1]=name，[2]=f
+	if entry == nil || !callsParallel(entry) {
+		return nil
+	}
+	return entry
+}
+
+// callsParallel 判断函数体内是否直接调用 testing.*.Parallel。
+func callsParallel(fn *ssa.Function) bool {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			c, ok := in.(*ssa.Call)
+			if !ok || c.Call.IsInvoke() {
+				continue
+			}
+			f := c.Call.StaticCallee()
+			if f == nil {
+				continue
+			}
+			qn := qualifiedName(f)
+			if strings.HasPrefix(qn, "testing.") && strings.HasSuffix(qn, ".Parallel") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // buildSites 提取 goroutine 站点并沿静态调用边 + 闭包创建边传播，
 // 得到每个函数可能运行在哪些站点上（MHP 基础）。
 //
@@ -61,7 +119,7 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 		return s.ID
 	}
 
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		// main / init 归属站点 0
 		if fn.Name() == "main" || fn.Name() == "init" {
 			entrySites[fn] = append(entrySites[fn], 0)
@@ -72,6 +130,8 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 				case *ssa.Call:
 					if !v.Call.IsInvoke() {
 						addEdge(fn, v.Call.StaticCallee())
+					} else if f := res.invokeCallee[&v.Call]; f != nil {
+						addEdge(fn, f) // M5 R10c：单实现去虚化
 					}
 					if entry, recv := errgroupGoCallee(&v.Call); entry != nil {
 						grp := ""
@@ -81,9 +141,17 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 						}
 						newSite(nil, v, entry, fset.Position(v.Pos()), grp)
 					}
+					if entry := afterFuncCallee(&v.Call); entry != nil {
+						newSite(nil, v, entry, fset.Position(v.Pos()), "")
+					}
+					if entry := tRunCallee(&v.Call); entry != nil {
+						newSite(nil, v, entry, fset.Position(v.Pos()), "")
+					}
 				case *ssa.Defer:
 					if !v.Call.IsInvoke() {
 						addEdge(fn, v.Call.StaticCallee())
+					} else if f := res.invokeCallee[&v.Call]; f != nil {
+						addEdge(fn, f)
 					}
 				case *ssa.MakeClosure:
 					if cf, ok := v.Fn.(*ssa.Function); ok {
@@ -97,6 +165,8 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 					var entry *ssa.Function
 					if !v.Call.IsInvoke() {
 						entry = v.Call.StaticCallee()
+					} else {
+						entry = res.invokeCallee[&v.Call]
 					}
 					if entry == nil {
 						if mc, ok := v.Call.Value.(*ssa.MakeClosure); ok {
@@ -151,20 +221,46 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 		}
 	}
 
-	// M2 循环展开 k=2：循环内 spawn 的站点再复制一份，模拟同一 go 语句在
-	// 多次迭代启动的多个实例（不同 goroutine，彼此无 HB）。
+	// M2 循环展开 k=2 + M5 R9 多实例传播：
+	// 一个站点是"多实例"当且仅当
+	//   ① spawn 指令位于语法循环内（同一 go 语句多次迭代启动）；或
+	//   ② spawn 指令所在函数可运行在某个多实例站点上——父协程的多个实例
+	//     可并发运行，其体内的同一条 go 语句因此也有多个并发实例
+	//     （嵌套 spawn：循环 → 外层协程 → 内层 go，内层不在语法循环里）。
+	// 每个多实例站点复制一份克隆站点，使"同一 go 语句不同实例"可配对。
 	orig := len(sites)
-	for i := 0; i < orig; i++ {
-		s := sites[i]
-		var spawnBlk *ssa.BasicBlock
-		if s.Go != nil {
-			spawnBlk = s.Go.Block()
-		} else if s.Call != nil {
-			spawnBlk = s.Call.Block()
-		}
-		if s.ID == 0 || spawnBlk == nil || !inLoop(spawnBlk) {
+	multi := make([]bool, orig)
+	spawnFn := make([]*ssa.Function, orig)
+	for i := 1; i < orig; i++ {
+		sp := spawnInstrOf(sites[i])
+		if sp == nil || sp.Block() == nil {
 			continue
 		}
+		spawnFn[i] = sp.Block().Parent()
+		if inLoop(sp.Block()) {
+			multi[i] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := 1; i < orig; i++ {
+			if multi[i] || spawnFn[i] == nil {
+				continue
+			}
+			for _, p := range out[spawnFn[i]] {
+				if p > 0 && p < orig && multi[p] {
+					multi[i] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	for i := 1; i < orig; i++ {
+		if !multi[i] {
+			continue
+		}
+		s := sites[i]
 		cl := &Site{ID: len(sites), Go: s.Go, Call: s.Call, Entry: s.Entry, Pos: s.Pos, CloneOf: s.ID, Group: s.Group}
 		sites = append(sites, cl)
 		for fn, ss := range out {

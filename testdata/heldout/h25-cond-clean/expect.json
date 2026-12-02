@@ -1,0 +1,6 @@
+{
+  "races": 0,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "sync.Cond 配合 Mutex：写均在临界区内"
+}

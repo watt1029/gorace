@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "同一次激活内 spawn 的两个子协程一写一读局部 n；函数被调用两次（跨激活不应吞掉同激活内竞态）"
+}

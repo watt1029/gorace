@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "对象经 channel 传递后双方都写 t.a：send 之后的写不被 HB 覆盖"
+}

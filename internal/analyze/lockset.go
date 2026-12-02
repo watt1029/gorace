@@ -38,7 +38,7 @@ func lockMeet(a, b LockSet) LockSet {
 	return out
 }
 
-func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site) *lockResult {
+func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site, res *resolver) *lockResult {
 	lr := &lockResult{
 		mustAt:    map[ssa.Instruction]LockSet{},
 		summaries: map[*ssa.Function]*funcSummary{},
@@ -53,7 +53,7 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 			spawnEntry[s.Entry] = true
 		}
 	}
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		for _, b := range fn.Blocks {
 			for _, instr := range b.Instrs {
 				var c *ssa.CallCommon
@@ -63,10 +63,16 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 				case *ssa.Defer:
 					c = &v.Call
 				}
-				if c == nil || c.IsInvoke() {
+				if c == nil {
 					continue
 				}
-				if f := c.StaticCallee(); f != nil {
+				var f *ssa.Function
+				if c.IsInvoke() {
+					f = res.invokeCallee[c] // M5 R10c
+				} else if f = c.StaticCallee(); f == nil {
+					f = res.storedCallee(c.Value) // M5：经字段中转的闭包调用
+				}
+				if f != nil {
 					callSites[f] = append(callSites[f], instr)
 				}
 			}
@@ -76,7 +82,7 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 	// 全局不动点：反复扫描所有函数直到摘要稳定
 	for pass := 0; pass < 10; pass++ {
 		changed := false
-		for fn := range funcs {
+		for _, fn := range sortedFuncs(funcs) {
 			s, mustAt := analyzeFuncLocks(fn, idx, lr.summaries)
 			for instr, m := range mustAt {
 				lr.mustAt[instr] = m
@@ -93,7 +99,7 @@ func computeLocksets(funcs map[*ssa.Function]bool, idx *syncIndex, sites []*Site
 	}
 
 	// ctxMust：所有静态调用点 must 的交集；入口函数（main/init/spawn）并入空集
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		ctx := LockSet{}
 		cs := callSites[fn]
 		if fn.Name() == "main" || fn.Name() == "init" || spawnEntry[fn] || len(cs) == 0 {
@@ -124,6 +130,7 @@ func analyzeFuncLocks(fn *ssa.Function, idx *syncIndex, summaries map[*ssa.Funct
 	in := map[*ssa.BasicBlock]LockSet{}
 	out := map[*ssa.BasicBlock]LockSet{}
 	mustAt := map[ssa.Instruction]LockSet{}
+	acquired := map[string]bool{} // 本函数内获取过的锁（defer 出口摘要用）
 
 	transfer := func(b *ssa.BasicBlock, start LockSet, record bool) (LockSet, map[string]bool) {
 		cur := start.clone()
@@ -136,6 +143,7 @@ func analyzeFuncLocks(fn *ssa.Function, idx *syncIndex, summaries map[*ssa.Funct
 				for _, lk := range op.locks {
 					if op.isLock {
 						cur[lk] = op.mode
+						acquired[lk] = true
 					} else {
 						if _, held := cur[lk]; !held {
 							removed[lk] = true
@@ -211,6 +219,14 @@ func analyzeFuncLocks(fn *ssa.Function, idx *syncIndex, summaries map[*ssa.Funct
 			_, isExit = b.Instrs[len(b.Instrs)-1].(*ssa.Return)
 		}
 		if isExit {
+			// M5 R1：defer 的 Unlock 在函数退出时执行——出口持有集中去掉
+			// 这些锁；若锁并非本函数获取（来自调用方），计入 removed 摘要。
+			for _, lk := range idx.deferUnlocks[fn] {
+				delete(o, lk)
+				if !acquired[lk] {
+					removed[lk] = true
+				}
+			}
 			if first {
 				added = o
 				first = false

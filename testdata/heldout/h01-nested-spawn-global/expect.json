@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "循环内外层协程各自再 spawn 内层协程写全局 sink；无任何同步"
+}

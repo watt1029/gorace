@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "局部变量取地址作为 goroutine 函数参数，被调方 *p++"
+}

@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "close→recv 两个接收方，其中一方写 x 另一方读 x：接收方之间无 HB"
+}

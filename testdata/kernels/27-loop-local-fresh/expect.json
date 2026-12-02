@@ -1,6 +1,6 @@
 {
-  "races": 0,
+  "races": 1,
   "known_fp": false,
   "known_fn": false,
-  "note": "循环内 spawn 的被调函数局部对象每调用独立，跨实例配对是结构性误报（M4 每调用新鲜度）"
+  "note": "真竞态：多个子协程无保护写全局 sink（go run -race 3/3 触发）。被调函数局部 t 每调用独立不构成竞态（M4 已覆盖，原子 sink 变体见 heldout h35）。当前因 R9（嵌套 spawn 单实例）漏报"
 }

@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "t.Parallel() 子测试并行写包级变量 counter（test 包）"
+}

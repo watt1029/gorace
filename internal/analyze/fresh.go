@@ -267,11 +267,12 @@ func inNaturalLoop(h, x *ssa.BasicBlock) bool {
 
 // callTree 惰性计算"函数 f 的同步调用子树"（只经普通调用，不含 go/defer）。
 type callTree struct {
-	memo map[*ssa.Function]map[*ssa.Function]bool
+	memo   map[*ssa.Function]map[*ssa.Function]bool
+	invoke map[*ssa.CallCommon]*ssa.Function
 }
 
-func newCallTree() *callTree {
-	return &callTree{memo: map[*ssa.Function]map[*ssa.Function]bool{}}
+func newCallTree(invoke map[*ssa.CallCommon]*ssa.Function) *callTree {
+	return &callTree{memo: map[*ssa.Function]map[*ssa.Function]bool{}, invoke: invoke}
 }
 
 func (c *callTree) reach(f *ssa.Function) map[*ssa.Function]bool {
@@ -294,7 +295,7 @@ func (c *callTree) reach(f *ssa.Function) map[*ssa.Function]bool {
 				if !ok {
 					continue
 				}
-				if callee := callCallee(&call.Call); callee != nil {
+				if callee := callCallee(&call.Call, c.invoke); callee != nil {
 					kids = append(kids, callee)
 				}
 			}

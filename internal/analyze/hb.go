@@ -1,6 +1,10 @@
 package analyze
 
 import (
+
+
+
+
 	"fmt"
 	"go/token"
 	"strings"
@@ -29,10 +33,13 @@ const maxHBNodes = 30000
 type hbGraph struct {
 	adj  map[string]map[string]struct{}
 	memo map[[2]string]bool
+	// onceBody：作为 sync.Once.Do 回调的函数——其体全局至多执行一次，
+	// 跨实例自配对/同体互配对不构成竞态（M5）。
+	onceBody map[*ssa.Function]bool
 }
 
 func newHBGraph() *hbGraph {
-	return &hbGraph{adj: map[string]map[string]struct{}{}, memo: map[[2]string]bool{}}
+	return &hbGraph{adj: map[string]map[string]struct{}{}, memo: map[[2]string]bool{}, onceBody: map[*ssa.Function]bool{}}
 }
 
 func (g *hbGraph) register(n string) {
@@ -119,7 +126,40 @@ func instrBefore(x, y ssa.Instruction, order map[ssa.Instruction]int) bool {
 			return true
 		}
 	}
+	// M5 R5：分支内的写不支配汇聚块，但只要 x 不在任何环上（每次激活
+	// 至多执行一次）且 y 从 x 可达，则 x 的任何一次执行必然先于 y：
+	// 若 y 能先于 x，则 y→x 可达，与 x→y 构成经过 x 的环，和
+	// !inLoop(x) 矛盾。由此覆盖 if/else 分支写 → 汇聚块后的 spawn。
+	if !inLoop(x.Block()) && blockReaches(x.Block(), y.Block()) {
+		return true
+	}
 	return false
+}
+
+// reachCache 缓存每个块的后继可达集（SSA 块指针在单次构建内稳定）。
+var reachCache = map[*ssa.BasicBlock]map[*ssa.BasicBlock]bool{}
+
+func blockReaches(from, to *ssa.BasicBlock) bool {
+	if from == to {
+		return true
+	}
+	set, ok := reachCache[from]
+	if !ok {
+		set = map[*ssa.BasicBlock]bool{}
+		stack := []*ssa.BasicBlock{from}
+		for len(stack) > 0 {
+			b := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, s := range b.Succs {
+				if !set[s] {
+					set[s] = true
+					stack = append(stack, s)
+				}
+			}
+		}
+		reachCache[from] = set
+	}
+	return set[to]
 }
 
 func closureEntry(v ssa.Value) *ssa.Function {
@@ -173,9 +213,12 @@ func closureEntry(v ssa.Value) *ssa.Function {
 // （闭包）发起的动态调用，若函数值可静态解析为某个已知闭包，则返回它。
 // 这让"replyFunc() 这类本地闭包直调"也参与站内跨函数调用边，避免因闭包
 // 调用边界缺失而把"闭包内写 → spawn 后子协程读"误判成无序。
-func callCallee(c *ssa.CallCommon) *ssa.Function {
-	if c == nil || c.IsInvoke() {
+func callCallee(c *ssa.CallCommon, invoke map[*ssa.CallCommon]*ssa.Function) *ssa.Function {
+	if c == nil {
 		return nil
+	}
+	if c.IsInvoke() {
+		return invoke[c] // M5 R10c：单实现去虚化
 	}
 	if f := c.StaticCallee(); f != nil {
 		return f
@@ -190,7 +233,7 @@ type callSiteRec struct {
 }
 
 // collectCallSites 汇总站点上下文中的调用点（用于站内跨函数/入口传递边）。
-func collectCallSites(funcSites map[*ssa.Function][]int) map[*ssa.Function][]callSiteRec {
+func collectCallSites(funcSites map[*ssa.Function][]int, invoke map[*ssa.CallCommon]*ssa.Function) map[*ssa.Function][]callSiteRec {
 	out := map[*ssa.Function][]callSiteRec{}
 	for fn, ss := range funcSites {
 		for _, b := range fn.Blocks {
@@ -199,7 +242,7 @@ func collectCallSites(funcSites map[*ssa.Function][]int) map[*ssa.Function][]cal
 				if !ok {
 					continue
 				}
-				callee := callCallee(&c.Call)
+				callee := callCallee(&c.Call, invoke)
 				if callee == nil {
 					continue
 				}
@@ -212,7 +255,7 @@ func collectCallSites(funcSites map[*ssa.Function][]int) map[*ssa.Function][]cal
 	return out
 }
 
-func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site) *hbGraph {
+func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Function][]int, sites []*Site, invoke map[*ssa.CallCommon]*ssa.Function) *hbGraph {
 	g := newHBGraph()
 	siteFn := map[int]map[*ssa.Function][]ssa.Instruction{}
 
@@ -278,7 +321,34 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
-	byCallee := collectCallSites(funcSites)
+	byCallee := collectCallSites(funcSites, invoke)
+
+	// 指令 → 访问表（R4 每迭代新鲜度判定用）。
+	accByInstr := map[ssa.Instruction][]*Access{}
+	for _, a := range accesses {
+		accByInstr[a.Instr] = append(accByInstr[a.Instr], a)
+	}
+	// perIterFresh：指令 x 的全部访问根都是"与 spawn 同一自然循环体内
+	// 分配、且不逃逸"的对象——每次迭代新建（go1.22+ range 变量、循环内
+	// `tmp := v` 拷贝），本迭代的写先于本迭代的 spawn，且子协程只触及
+	// 本迭代的对象，跨迭代配对天然是不同对象。此时循环体内的写可以连
+	// spawn 边（M5 R4：原先整体跳过造成 bCap/range 变量类误报）。
+	perIterFresh := func(x, sp ssa.Instruction) bool {
+		as := accByInstr[x]
+		if len(as) == 0 {
+			return false
+		}
+		for _, a := range as {
+			al, ok := a.Loc.Root.Base.(*ssa.Alloc)
+			if !ok || al.Parent() != sp.Block().Parent() {
+				return false
+			}
+			if !inSameLoopBody(al.Block(), sp.Block()) || escapesInstance(al) {
+				return false
+			}
+		}
+		return true
+	}
 
 	// 2. 站内跨函数调用边（callee 在该站点仅一个调用点时；否则可能假 HB）
 	if g.size() <= maxHBNodes {
@@ -313,25 +383,30 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
-	// 包级 init（含全局变量初始化）在 main 之前完成：init 的所有事件 → main 的所有事件。
-	// 缺这条边时，"init 里写全局配置 / 子 goroutine 读"会被误报成竞态（真实仓库高频）。
+	// 包级 init（含全局变量初始化）先于一切运行期代码完成（M5 R3）：
+	// init 的所有节点 → 站点 0 入口，站点 0 入口 → 站点 0 的全部非 init 节点。
+	// 入口再经 spawn 入口传递边（§3）到达所有子站点，因此 init 写 → 任何
+	// goroutine 读都有 HB。旧实现只连 name=="main" 的指令节点，测试包
+	// （无 main）与闭包/子协程函数全部漏连，是真实仓库高频误报源。
 	if fns, ok := siteFn[0]; ok {
-		var mainNodes, initNodes []string
+		initNodes := map[string]bool{}
 		for fn := range fns {
-			switch name := fn.Name(); {
-			case name == "main":
+			if strings.HasPrefix(fn.Name(), "init") {
 				for _, in := range fns[fn] {
-					mainNodes = append(mainNodes, nodeKey(0, in))
-				}
-			case strings.HasPrefix(name, "init"):
-				for _, in := range fns[fn] {
-					initNodes = append(initNodes, nodeKey(0, in))
+					initNodes[nodeKey(0, in)] = true
 				}
 			}
 		}
-		for _, a := range initNodes {
-			for _, b := range mainNodes {
-				g.addEdge(a, b)
+		if len(initNodes) > 0 {
+			entry := entryKey(0)
+			g.register(entry)
+			for _, n := range g.siteNodes(0) {
+				if n != entry && !initNodes[n] {
+					g.addEdge(entry, n)
+				}
+			}
+			for n := range initNodes {
+				g.addEdge(n, entry)
 			}
 		}
 	}
@@ -367,7 +442,7 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 				if !instrBefore(x, spawnInstr, order) {
 					continue
 				}
-				if cyclic && inLoop(x.Block()) {
+				if cyclic && inLoop(x.Block()) && !perIterFresh(x, spawnInstr) {
 					continue
 				}
 				g.addEdge(nodeKey(p, x), entryKey(s.ID))
@@ -376,6 +451,25 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 			// spawn，因此入口→子站入口恒成立（对循环内的 spawn 也成立，
 			// 且不会像"循环体访问"那样引入跨迭代的假偏序）。
 			g.addEdge(entryKey(p), entryKey(s.ID))
+			// M5 R4b：spawn 在循环内、但 spawn 所在函数是被调用的（闭包/
+			// 辅助函数）——调用方在调用点之前、循环之外的访问先于该函数
+			// 的每次激活，从而先于其体内每个 spawn 实例。cyclic 跳过只应
+			// 作用于"循环体内的访问"，不应吞掉调用方链上的循环外写
+			// （cockroach_6181：db 初始化在调用 pauseLookup… 之前）。
+			if cyclic {
+				for _, r := range byCallee[fn] {
+					if r.site != p {
+						continue
+					}
+					ci := r.in
+					caller := ci.Block().Parent()
+					for _, x := range siteFn[p][caller] {
+						if instrBefore(x, ci, order) && !inLoop(x.Block()) {
+							g.addEdge(nodeKey(p, x), entryKey(s.ID))
+						}
+					}
+				}
+			}
 			// spawn 之前完成的调用：被调方在本次调用中执行的事件先于 spawn。
 			// 这补上了"闭包内写 → 经本地闭包直调 → 之后才 spawn"的偏序
 			// （gost tcpipForwardRequest 的 t.Port 即此类）。只取该被调方在
@@ -431,12 +525,31 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		}
 	}
 
+	// eventSourceNodes：事件在 HB 图中的源节点。普通事件即其指令节点；
+	// defer 事件（M5 R1）实际执行在函数退出时，该函数本次激活内的所有
+	// 指令都先于它，因此以函数在该站点的全部节点为源。
+	eventSourceNodes := func(e *SyncEvent, s int) []string {
+		if !e.Deferred {
+			return []string{nodeKey(s, e.Instr)}
+		}
+		var out []string
+		for _, in := range siteFn[s][e.Fn] {
+			out = append(out, nodeKey(s, in))
+		}
+		return out
+	}
+
 	for obj, ds := range dones {
 		for _, d := range ds {
 			for _, w := range waits[obj] {
 				for _, sd := range funcSites[d.Fn] {
 					for _, sw := range funcSites[w.Fn] {
-						g.addEdge(nodeKey(sd, d.Instr), nodeKey(sw, w.Instr))
+						wkey := nodeKey(sw, w.Instr)
+						for _, src := range eventSourceNodes(d, sd) {
+							if src != wkey {
+								g.addEdge(src, wkey)
+							}
+						}
 					}
 				}
 			}
@@ -480,20 +593,47 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 		for _, r := range recvs[obj] {
 			for _, sc := range funcSites[cs[0].Fn] {
 				for _, sr := range funcSites[r.Fn] {
-					g.addEdge(nodeKey(sc, cs[0].Instr), nodeKey(sr, r.Instr))
+					rkey := nodeKey(sr, r.Instr)
+					for _, src := range eventSourceNodes(cs[0], sc) {
+						if src != rkey {
+							g.addEdge(src, rkey)
+						}
+					}
 				}
 			}
 		}
 	}
 
+	// Once：Do 回调体只执行一次，且先于**所有** Do 返回（跨站点/跨实例，
+	// M5：原先只连同站点，两个并发实例各自 Do 时回调写 vs 另一实例读误报）。
+	// 按 (对象, 回调函数) 分组：同一 Once 传不同回调的病态用法不跨组连边。
+	type onceKey struct {
+		obj   string
+		entry *ssa.Function
+	}
+	onceGroups := map[onceKey][]*SyncEvent{}
 	for _, e := range onceDos {
 		entry := closureEntry(e.Target)
 		if entry == nil {
 			continue
 		}
-		for _, s := range funcSites[e.Fn] {
-			for _, y := range siteFn[s][entry] {
-				g.addEdge(nodeKey(s, y), nodeKey(s, e.Instr))
+		k := onceKey{e.Obj, entry}
+		onceGroups[k] = append(onceGroups[k], e)
+	}
+	for k, es := range onceGroups {
+		g.onceBody[k.entry] = true
+		var body, rets []string
+		for _, e := range es {
+			for _, s := range funcSites[e.Fn] {
+				for _, y := range siteFn[s][k.entry] {
+					body = append(body, nodeKey(s, y))
+				}
+				rets = append(rets, nodeKey(s, e.Instr))
+			}
+		}
+		for _, a := range body {
+			for _, b := range rets {
+				g.addEdge(a, b)
 			}
 		}
 	}

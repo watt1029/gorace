@@ -77,12 +77,12 @@ func Run(dir string, cfg Config) (*Result, error) {
 		}
 	}
 
-	res := newResolver(prog.Fset, funcs)
+	res := newResolver(prog.Fset, funcs, buildInvokeTargets(prog, funcs))
 	sites, funcSites := buildSites(prog.Fset, res, funcs)
 	markRootSites(res, funcSites, sites)
 	idx := buildSyncIndex(prog.Fset, res, funcs)
 	accesses := extractAccesses(prog.Fset, funcs, funcSites, res)
-	lr := computeLocksets(funcs, idx, sites)
+	lr := computeLocksets(funcs, idx, sites, res)
 
 	// 填充访问点有效锁集 = 函数内 must ∪ ctxMust
 	for _, a := range accesses {
@@ -97,7 +97,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 		a.Must = eff
 	}
 
-	hb := buildHB(accesses, idx.events, funcSites, sites)
+	hb := buildHB(accesses, idx.events, funcSites, sites, res.invokeCallee)
 	issues := detect(accesses, sites, funcSites, res, cfg, hb)
 
 	stats := map[string]int{

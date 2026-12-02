@@ -1,0 +1,6 @@
+{
+  "races": 1,
+  "known_fp": false,
+  "known_fn": false,
+  "note": "经典：两个 goroutine 闭包捕获主协程局部变量 x 并自增"
+}

@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"sort"
 	"fmt"
 	"go/token"
 	"go/types"
@@ -20,18 +21,35 @@ type resolver struct {
 	rootCache  map[ssa.Value]*Root
 	roots      map[ssa.Value][]Loc
 	visiting   map[ssa.Value]bool
+	// invokeCallee：单实现去虚化结果（M5 R10c，run.go 注入）。
+	invokeCallee map[*ssa.CallCommon]*ssa.Function
+	// M5：经内存（结构体字段/全局）中转的闭包调用解析。
+	allFuncs   map[*ssa.Function]bool
+	storeIdx   map[string][]*ssa.Function // Loc.Key → 存入该位置的闭包函数
+	fieldIdx   map[string][]*ssa.Function // 类型+字段序号 → 闭包（容器中转根不一致时回退）
+	storeBuilt bool
+	// M5 R11：容器元素流。chan/map 中传入的对象与取出的值共享根。
+	flowBuilt bool
+	chanSends map[string][]ssa.Value // chanKey → send 的值
+	mapStores map[string][]ssa.Value // map Loc.Key → 存入的值
 }
 
-func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool) *resolver {
+func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*ssa.CallCommon]*ssa.Function) *resolver {
 	r := &resolver{
-		fset:       fset,
-		paramBinds: map[*ssa.Parameter][]ssa.Value{},
-		freeBinds:  map[*ssa.FreeVar][]ssa.Value{},
-		rootCache:  map[ssa.Value]*Root{},
-		roots:      map[ssa.Value][]Loc{},
-		visiting:   map[ssa.Value]bool{},
+		fset:         fset,
+		paramBinds:   map[*ssa.Parameter][]ssa.Value{},
+		freeBinds:    map[*ssa.FreeVar][]ssa.Value{},
+		rootCache:    map[ssa.Value]*Root{},
+		roots:        map[ssa.Value][]Loc{},
+		visiting:     map[ssa.Value]bool{},
+		invokeCallee: invoke,
+		allFuncs:     funcs,
+		storeIdx:     map[string][]*ssa.Function{},
+		fieldIdx:     map[string][]*ssa.Function{},
+		chanSends:    map[string][]ssa.Value{},
+		mapStores:    map[string][]ssa.Value{},
 	}
-	for fn := range funcs {
+	for _, fn := range sortedFuncs(funcs) {
 		for _, b := range fn.Blocks {
 			for _, instr := range b.Instrs {
 				switch v := instr.(type) {
@@ -58,7 +76,19 @@ func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool) *resolver {
 
 func (r *resolver) bindCall(c *ssa.CallCommon) {
 	if c.IsInvoke() {
-		return // 接口动态分发：M1 不解析（tainted，设计盲区 B2）
+		// M5 R10c：去虚化成功的接口调用——接收者绑定到接口值本身
+		// （resolve 经 MakeInterface 透明到达具体对象），其余实参顺移。
+		f := r.invokeCallee[c]
+		if f == nil || len(f.Params) == 0 {
+			return
+		}
+		r.paramBinds[f.Params[0]] = append(r.paramBinds[f.Params[0]], c.Value)
+		for i, p := range f.Params[1:] {
+			if i < len(c.Args) {
+				r.paramBinds[p] = append(r.paramBinds[p], c.Args[i])
+			}
+		}
+		return
 	}
 	f := c.StaticCallee()
 	if f == nil {
@@ -84,6 +114,25 @@ func (r *resolver) root(id string, typ types.Type, base ssa.Value) *Root {
 
 func (r *resolver) posID(v ssa.Value) string {
 	return r.fset.Position(v.Pos()).String()
+}
+
+
+// sortedFuncs 以稳定顺序返回函数集合。所有索引构建（paramBinds/storeIdx/
+// chanSends/mapStores 等）按此顺序 append，保证 resolve 的递归遍历顺序确定，
+// 从而环截断+记忆化的结果确定（消除 map 迭代导致的报告集合抖动）。
+func sortedFuncs(funcs map[*ssa.Function]bool) []*ssa.Function {
+	out := make([]*ssa.Function, 0, len(funcs))
+	for fn := range funcs {
+		out = append(out, fn)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ki, kj := out[i].RelString(nil), out[j].RelString(nil)
+		if ki != kj {
+			return ki < kj
+		}
+		return out[i].Pos() < out[j].Pos()
+	})
+	return out
 }
 
 // resolve 返回值 v 可能指向/代表的抽象内存位置集合。
@@ -193,15 +242,103 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 				if p, ok := r.paramCell(a); ok && pointerLike(p.Type()) {
 					return r.union(r.paramBinds[p]) // 透过指针形参 cell 加载 → 实参指向物
 				}
+				// M5 R11：spill cell 存的是指针值（t := <-ch; p := &x 等）
+				// → 加载转发到存入值的根（此前落在 cell 自身，Local 被过滤
+				// 或归因错误）。非指针内容（标量 cell）仍即 cell 本身。
+				if refs := a.Referrers(); refs != nil {
+					var vals []ssa.Value
+					allFlow := true
+					for _, rr := range *refs {
+						if st, ok := rr.(*ssa.Store); ok && st.Addr == a {
+							vals = append(vals, st.Val)
+							if !isFlowValue(st.Val) {
+								allFlow = false
+							}
+						}
+					}
+					if len(vals) > 0 && (allFlow || sentCell(a)) {
+						return r.union(vals)
+					}
+				}
 				return r.resolve(x.X) // &local 的解引用即 local 本身
 			}
 			var out []Loc
 			for _, l := range r.resolve(x.X) {
+				// M5：经自由变量/绑定链间接拿到的形参 spill cell，加载同样
+				// 转发到实参指向物（否则 defer inner.Done() 的对象键落在
+				// cell 上，与 main 里 inner.Wait() 的键不同，Done→Wait 边缺失）。
+				if a, ok := l.Root.Base.(*ssa.Alloc); ok && l.Field == "" {
+					if p, ok := r.paramCell(a); ok && pointerLike(p.Type()) {
+						out = append(out, r.union(r.paramBinds[p])...)
+						continue
+					}
+				}
 				out = append(out, Loc{Root: l.Root, Field: l.Field + "~"})
 			}
 			return out
 		}
+		if x.Op == token.ARROW {
+			// M5 R11：channel 接收值 = 该通道所有 send 值的根并集
+			// （此前落在通道根本身，被 isSyncOrChan 过滤 → 漏报）。
+			r.buildFlow()
+			var vs []ssa.Value
+			for _, l := range r.chanLocs(x.X) {
+				vs = append(vs, r.chanSends[chanKey(l.Key())]...)
+			}
+			if len(vs) > 0 {
+				return r.union(vs)
+			}
+			return []Loc{{Root: r.root("synth:"+r.posID(x), x.Type(), x)}}
+		}
 		return r.resolve(x.X)
+	case *ssa.Lookup:
+		// M5 R11：map 取值 = 该 map 所有存入值的根并集。
+		if _, ok := x.X.Type().Underlying().(*types.Map); ok {
+			r.buildFlow()
+			var vs []ssa.Value
+			for _, l := range r.resolve(x.X) {
+				vs = append(vs, r.mapStores[l.Key()]...)
+			}
+			if len(vs) > 0 {
+				return r.union(vs)
+			}
+		}
+		return []Loc{{Root: r.root("synth:"+r.posID(x), x.Type(), x)}}
+	case *ssa.Extract:
+		// select 接收值 / map range 值：同样回溯元素流。
+		r.buildFlow()
+		switch src := x.Tuple.(type) {
+		case *ssa.Select:
+			if x.Index > 0 {
+				ri := 0
+				for _, st := range src.States {
+					if st.Dir != types.RecvOnly {
+						continue
+					}
+					ri++
+					if ri == x.Index {
+						var vs []ssa.Value
+						for _, l := range r.chanLocs(st.Chan) {
+							vs = append(vs, r.chanSends[chanKey(l.Key())]...)
+						}
+						if len(vs) > 0 {
+							return r.union(vs)
+						}
+					}
+				}
+			}
+		case *ssa.Next:
+			if !src.IsString && x.Index == 2 {
+				var vs []ssa.Value
+				for _, l := range r.resolve(src.Iter) {
+					vs = append(vs, r.mapStores[l.Key()]...)
+				}
+				if len(vs) > 0 {
+					return r.union(vs)
+				}
+			}
+		}
+		return []Loc{{Root: r.root("synth:"+r.posID(x), x.Type(), x)}}
 	case *ssa.ChangeType:
 		return r.resolve(x.X)
 	case *ssa.Convert:
@@ -328,4 +465,180 @@ func (r *resolver) describe(l Loc) string {
 		return fmt.Sprintf("%s%s", name, l.Field)
 	}
 	return name
+}
+
+// storedCallee 解析"从内存加载后调用"的函数值（entry.cancel() 类）：
+// 加载源位置若全局恰好只存入过一个闭包/函数，则解析为该函数。
+// 供 lockset 收集调用点 must（写侧闭包在调用方锁内执行）。
+func (r *resolver) storedCallee(v ssa.Value) *ssa.Function {
+	u, ok := v.(*ssa.UnOp)
+	if !ok || u.Op != token.MUL {
+		return nil
+	}
+	if !r.storeBuilt {
+		r.storeBuilt = true
+		for _, fn := range sortedFuncs(r.allFuncs) {
+			for _, b := range fn.Blocks {
+				for _, in := range b.Instrs {
+					st, ok := in.(*ssa.Store)
+					if !ok {
+						continue
+					}
+					var cf *ssa.Function
+					switch x := st.Val.(type) {
+					case *ssa.MakeClosure:
+						cf, _ = x.Fn.(*ssa.Function)
+					case *ssa.Function:
+						cf = x
+					}
+					if cf == nil {
+						continue
+					}
+					for _, l := range r.resolve(st.Addr) {
+						r.storeIdx[l.Key()] = append(r.storeIdx[l.Key()], cf)
+					}
+					if fa, ok := st.Addr.(*ssa.FieldAddr); ok {
+						k := types.TypeString(fa.X.Type(), nil) + "#" + strconv.Itoa(fa.Field)
+						r.fieldIdx[k] = append(r.fieldIdx[k], cf)
+					}
+				}
+			}
+		}
+	}
+	var found *ssa.Function
+	n := 0
+	for _, l := range r.resolve(u.X) {
+		for _, f := range r.storeIdx[l.Key()] {
+			if f != found {
+				found = f
+				n++
+			}
+		}
+	}
+	if n == 1 {
+		return found
+	}
+	// 回退：加载源经容器（map 查找等）变成不透明根时，按"同类型同字段
+	// 全局唯一存入闭包"解析（实例不敏感，lockset 的 meet 语义可承受）。
+	if fa, ok := u.X.(*ssa.FieldAddr); ok {
+		k := types.TypeString(fa.X.Type(), nil) + "#" + strconv.Itoa(fa.Field)
+		var f2 *ssa.Function
+		n2 := 0
+		for _, f := range r.fieldIdx[k] {
+			if f != f2 {
+				f2 = f
+				n2++
+			}
+		}
+		if n2 == 1 {
+			return f2
+		}
+	}
+	return nil
+}
+
+// buildFlow 惰性建立容器元素流索引（chan send / map store）。
+func (r *resolver) buildFlow() {
+	if r.flowBuilt {
+		return
+	}
+	r.flowBuilt = true
+	for _, fn := range sortedFuncs(r.allFuncs) {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				switch st := in.(type) {
+				case *ssa.Send:
+					for _, l := range r.chanLocs(st.Chan) {
+						k := chanKey(l.Key())
+						r.chanSends[k] = append(r.chanSends[k], st.X)
+					}
+				case *ssa.MapUpdate:
+					for _, l := range r.resolve(st.Map) {
+						r.mapStores[l.Key()] = append(r.mapStores[l.Key()], st.Value)
+					}
+				}
+			}
+		}
+	}
+}
+
+// chanLocs 归一化 channel 身份：spill cell（捕获/落地）两侧对称地
+// 穿透到存入的 chan 值，避免"加载侧转发、捕获侧不转发"的键不一致。
+func (r *resolver) chanLocs(v ssa.Value) []Loc {
+	cur := r.resolve(v)
+	// 多层 spill（闭包内 freevar 再落地）需迭代穿透到不动点。
+	for i := 0; i < 4; i++ {
+		var next []Loc
+		changed := false
+		for _, l := range cur {
+			if a, ok := l.Root.Base.(*ssa.Alloc); ok && l.Field == "" {
+				if refs := a.Referrers(); refs != nil {
+					var vals []ssa.Value
+					allFlow := true
+					for _, rr := range *refs {
+						if st, ok := rr.(*ssa.Store); ok && st.Addr == a {
+							vals = append(vals, st.Val)
+							if !isFlowValue(st.Val) {
+								allFlow = false
+							}
+						}
+					}
+					if len(vals) > 0 && allFlow {
+						next = append(next, r.union(vals)...)
+						changed = true
+						continue
+					}
+				}
+			}
+			next = append(next, l)
+		}
+		cur = next
+		if !changed {
+			break
+		}
+	}
+	return cur
+}
+
+// isFlowValue：值来自容器接收/取出（channel recv、map lookup/range、
+// select 接收）。只有这类值的 spill cell 才做加载转发——普通指针
+// 别名（p := &x）的转发会把大量每调用局部对象暴露成跨实例假共享。
+func isFlowValue(v ssa.Value) bool {
+	switch x := v.(type) {
+	case *ssa.UnOp:
+		return x.Op == token.ARROW
+	case *ssa.Lookup:
+		_, ok := x.X.Type().Underlying().(*types.Map)
+		return ok
+	case *ssa.Extract:
+		switch x.Tuple.(type) {
+		case *ssa.Select, *ssa.Next:
+			return true
+		}
+	}
+	return false
+}
+
+// sentCell：spill cell 的加载值被直接 send 到 channel——对象经通道
+// 共享，加载应转发到存入的对象根（h29：生产者 &T{} 经 ch 传给消费者）。
+func sentCell(a *ssa.Alloc) bool {
+	refs := a.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, rr := range *refs {
+		u, ok := rr.(*ssa.UnOp)
+		if !ok || u.Op != token.MUL {
+			continue
+		}
+		if u.Referrers() == nil {
+			continue
+		}
+		for _, ur := range *u.Referrers() {
+			if sd, ok := ur.(*ssa.Send); ok && sd.X == u {
+				return true
+			}
+		}
+	}
+	return false
 }
