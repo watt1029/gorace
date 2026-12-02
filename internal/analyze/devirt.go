@@ -55,14 +55,24 @@ func buildInvokeTargets(prog *ssa.Program, funcs map[*ssa.Function]bool) map[*ss
 					continue
 				}
 				key := types.TypeString(iface, nil) + "." + c.Method.Name()
-				if fs, done := cache[key]; done {
-					if len(fs) > 0 {
-						out[c] = fs
-					}
-					continue
+				targets, done := cache[key]
+				if !done {
+					targets = allImpls(runtime, iface, c.Method, byObj)
+					cache[key] = targets
 				}
-				targets := allImpls(runtime, iface, c.Method, byObj)
-				cache[key] = targets
+				if len(targets) > 1 {
+					// M8-B：接收者类型驱动 narrowing（逐调用点）。多实现接口
+					// 调用，若接收者值的动态类型唯一（经 MakeInterface 操作数
+					// 类型语法提取），解析到该具体类型的方法。修复
+					// sendStreamAckHandler.OnAcked 经多实现接口分发、单实现
+					// 去虚化失败致接收者未绑定、锁键为空、ctxMust 交集空的 FP。
+					// 仅按本调用点接收者实际类型 narrowing，不做全局 may union。
+					if t := uniqueRecvType(c.Value); t != nil {
+						if f := implForType(t, iface, c.Method, byObj); f != nil {
+							targets = []*ssa.Function{f}
+						}
+					}
+				}
 				if len(targets) > 0 {
 					out[c] = targets
 				}
@@ -97,4 +107,64 @@ func allImpls(runtime []types.Type, iface *types.Interface, m *types.Func, byObj
 		}
 	}
 	return found
+}
+
+// uniqueRecvType 提取接口接收者值的唯一动态具体类型。经 MakeInterface
+// 的操作数类型语法得到（不依赖指针分析）；Phi 汇合多类型时返回 nil
+// （不 narrowing，保守）。返回的类型可能是指针或值类型。
+func uniqueRecvType(v ssa.Value) types.Type {
+	var found types.Type
+	var walk func(ssa.Value) bool
+	walk = func(x ssa.Value) bool {
+		switch t := x.(type) {
+		case *ssa.MakeInterface:
+			ct := t.X.Type()
+			if found == nil {
+				found = ct
+			} else if !types.Identical(found, ct) {
+				return false
+			}
+			return true
+		case *ssa.Phi:
+			for _, e := range t.Edges {
+				if !walk(e) {
+					return false
+				}
+			}
+			return true
+		case *ssa.ChangeType:
+			return walk(t.X)
+		case *ssa.TypeAssert:
+			ct := t.Type()
+			if found == nil {
+				found = ct
+			} else if !types.Identical(found, ct) {
+				return false
+			}
+			return true
+		}
+		return false
+	}
+	if walk(v) {
+		return found
+	}
+	return nil
+}
+
+// implForType 返回具体类型 t 上接口方法 m 的目标包 SSA 函数（若 t 实现
+// iface 且方法声明在目标包内）。t 与 *t 都尝试。
+func implForType(t types.Type, iface *types.Interface, m *types.Func, byObj map[types.Object]*ssa.Function) *ssa.Function {
+	for _, U := range []types.Type{t, types.NewPointer(t)} {
+		if !types.Implements(U, iface) {
+			continue
+		}
+		sel := types.NewMethodSet(U).Lookup(m.Pkg(), m.Name())
+		if sel == nil || !types.Identical(sel.Type(), m.Type()) {
+			continue
+		}
+		if f := byObj[sel.Obj()]; f != nil {
+			return f
+		}
+	}
+	return nil
 }
