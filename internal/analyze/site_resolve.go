@@ -91,14 +91,16 @@ func newSiteResolver(res *resolver, funcSites map[*ssa.Function][]int, sites []*
 
 func (sr *siteResolver) bindCtx(c *ssa.CallCommon, caller *ssa.Function) {
 	if c.IsInvoke() {
-		f := sr.res.invokeCallee[c]
-		if f == nil || len(f.Params) == 0 {
-			return
-		}
-		sr.paramCtx[f.Params[0]] = append(sr.paramCtx[f.Params[0]], ctxBind{caller, c.Value})
-		for i, p := range f.Params[1:] {
-			if i < len(c.Args) {
-				sr.paramCtx[p] = append(sr.paramCtx[p], ctxBind{caller, c.Args[i]})
+		// M8-A：多实现时绑定到全部候选（may union）
+		for _, f := range sr.res.invokeCallee[c] {
+			if len(f.Params) == 0 {
+				continue
+			}
+			sr.paramCtx[f.Params[0]] = append(sr.paramCtx[f.Params[0]], ctxBind{caller, c.Value})
+			for i, p := range f.Params[1:] {
+				if i < len(c.Args) {
+					sr.paramCtx[p] = append(sr.paramCtx[p], ctxBind{caller, c.Args[i]})
+				}
 			}
 		}
 		return
