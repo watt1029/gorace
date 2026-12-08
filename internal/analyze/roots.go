@@ -1,8 +1,8 @@
 package analyze
 
 import (
-	"sort"
 	"fmt"
+	"sort"
 	"go/token"
 	"go/types"
 	"strconv"
@@ -101,6 +101,96 @@ func (r *resolver) bindCall(c *ssa.CallCommon) {
 			r.paramBinds[p] = append(r.paramBinds[p], c.Args[i])
 		}
 	}
+}
+
+// funcTargets 解析函数值 v 的全部静态目标函数（M9-C2 函数值流）。
+// 追踪：函数常量/MakeClosure 直接目标；MakeInterface/ChangeType/Convert
+// 解包；函数类型形参/自由变量经 paramBinds/freeBinds 绑定链回溯实参；
+// Phi 取并；单存 spill cell 穿透；经字段/全局存储的闭包（storedCallee）。
+// 覆盖 Until(f) 参数链、doWorkPiece 参数闭包、phase.f 字段函数值、
+// 方法值等间接调用——此前 StaticCallee=nil 且非 invoke → 无调用边 →
+// 被调函数体访问整体不可见（最大漏报类 ~11/19）。
+// 环截断（seen）+ 深度上限保证终止；多目标返回 may 集。
+func (r *resolver) funcTargets(v ssa.Value) []*ssa.Function {
+	seen := map[ssa.Value]bool{}
+	added := map[*ssa.Function]bool{}
+	var out []*ssa.Function
+	var walk func(ssa.Value, int)
+	walk = func(v ssa.Value, depth int) {
+		if v == nil || depth > 8 || seen[v] {
+			return
+		}
+		seen[v] = true
+		add := func(f *ssa.Function) {
+			if f != nil && !added[f] {
+				added[f] = true
+				out = append(out, f)
+			}
+		}
+		switch t := v.(type) {
+		case *ssa.Function:
+			add(t)
+		case *ssa.Alloc:
+			if t.Referrers() != nil {
+				var only ssa.Value
+				n := 0
+				for _, rr := range *t.Referrers() {
+					if st, ok := rr.(*ssa.Store); ok && st.Addr == t {
+						only = st.Val
+						n++
+					}
+				}
+				if n == 1 {
+					walk(only, depth+1)
+				}
+			}
+		case *ssa.MakeClosure:
+			if f, ok := t.Fn.(*ssa.Function); ok {
+				add(f)
+			}
+		case *ssa.MakeInterface:
+			walk(t.X, depth+1)
+		case *ssa.ChangeType:
+			walk(t.X, depth+1)
+		case *ssa.Convert:
+			walk(t.X, depth+1)
+		case *ssa.Parameter:
+			for _, a := range r.paramBinds[t] {
+				walk(a, depth+1)
+			}
+		case *ssa.FreeVar:
+			for _, a := range r.freeBinds[t] {
+				walk(a, depth+1)
+			}
+		case *ssa.Phi:
+			for _, e := range t.Edges {
+				walk(e, depth+1)
+			}
+		case *ssa.UnOp:
+			if t.Op == token.MUL {
+				switch t.X.(type) {
+				case *ssa.FreeVar, *ssa.Parameter, *ssa.Phi:
+					walk(t.X, depth+1)
+				}
+				if al, ok := t.X.(*ssa.Alloc); ok && al.Referrers() != nil {
+					var only ssa.Value
+					n := 0
+					for _, rr := range *al.Referrers() {
+						if st, ok := rr.(*ssa.Store); ok && st.Addr == al {
+							only = st.Val
+							n++
+						}
+					}
+					if n == 1 {
+						walk(only, depth+1)
+					}
+				}
+				add(r.storedCallee(t))
+			}
+		}
+	}
+	walk(v, 0)
+	return out
 }
 
 func (r *resolver) root(id string, typ types.Type, base ssa.Value) *Root {

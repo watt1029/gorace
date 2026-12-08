@@ -162,7 +162,13 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 				switch v := instr.(type) {
 				case *ssa.Call:
 					if !v.Call.IsInvoke() {
-						addEdge(fn, v.Call.StaticCallee())
+						if sc := v.Call.StaticCallee(); sc != nil {
+							addEdge(fn, sc)
+						} else {
+							for _, f := range res.funcTargets(v.Call.Value) {
+								addEdge(fn, f) // M9-C2 函数值流
+							}
+						}
 					} else {
 						for _, f := range res.invokeCallee[&v.Call] {
 							addEdge(fn, f) // M5 R10c 去虚化；M8-A 多实现
@@ -184,7 +190,13 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 					}
 				case *ssa.Defer:
 					if !v.Call.IsInvoke() {
-						addEdge(fn, v.Call.StaticCallee())
+						if sc := v.Call.StaticCallee(); sc != nil {
+							addEdge(fn, sc)
+						} else {
+							for _, f := range res.funcTargets(v.Call.Value) {
+								addEdge(fn, f) // M9-C2 函数值流
+							}
+						}
 					} else {
 						for _, f := range res.invokeCallee[&v.Call] {
 							addEdge(fn, f)
@@ -208,6 +220,12 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 					if entry == nil {
 						if mc, ok := v.Call.Value.(*ssa.MakeClosure); ok {
 							entry, _ = mc.Fn.(*ssa.Function)
+						}
+					}
+					if entry == nil {
+						// M9-C2：函数值 spawn（go f()，f 为参数/字段函数值）
+						if fs := res.funcTargets(v.Call.Value); len(fs) == 1 {
+							entry = fs[0]
 						}
 					}
 					if entry == nil {
