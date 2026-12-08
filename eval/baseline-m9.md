@@ -51,3 +51,20 @@ blocking 死锁内核（范围外）新增 4 报：cockroach_1055/35073、hugo_3
 
 函数值流分析（参数/字段/方法值绑定 + 标准库高阶回调）是最大单一缺口，且与消 quic FP 所需动态类型流追踪同源——召回与精度同向。预期覆盖 ~9 例。
 仍待用户拍板：零漏报承载形式（双层输出 vs 置信度分档）、KPI 口径（建议 race-class 26/26）。
+## 7. M9-C 进展（单内核双预设 + 函数值流）
+
+**C1 双预设核心（da788c7）**：Config.Preset(precise|audit)，Issue 加 low 档 + SuppressedBy。四条启发式抑制（freshPerInstance/activationLocalSkip/siteDisjoint/bindingSiteDisjoint）在 audit 降级 low+原因保留、precise 照旧丢弃；sound 过滤两预设均丢弃。不变量 precise⊆audit 校验通过（gost precise 6 ⊆ audit 96）。内核 14/14、heldout 21/21。
+
+**C2 函数值流（89c14da）**：resolver.funcTargets 追踪函数常量/MakeClosure/接口解包/Parameter(paramBinds)/FreeVar(freeBinds)/Phi/单存 spill cell(Alloc+UnOp) 穿透/storedCallee，环截断+深度 8；接入 Call/Defer/Go 间接调用边。
+
+| 指标 | M9-B | M9-C2 | 说明 |
+|---|---|---|---|
+| race-class 检出 | 10/26 | **11/26** | +kubernetes/70892（Anonymous，doWorkPiece 参数闭包）|
+| race-class FN | 61.5% | **57.7%** | |
+| nonblocking 检出内核 | 12 | 13 | 唯一变化 70892 0→1 |
+| gost | 6 | 6 | 真实项目零新增 FP |
+| quic-go | 7 | 7 | 同上 |
+| 内核/heldout | 14/14·21/21 | 14/14·21/21 | 全绿 |
+| blocking 范围外报告 | 4 | 9 | +cockroach/1462×2、etcd/7902×2、syncthing/5795×1（记 FP 不门禁）|
+
+**C2 已诊断的剩余断点（留 C3）**：Until 链变体 88331/79631/81148/81091 的 funcTargets 已能解析到方法值绑定包装器（`go Until(p.flushBackoffQCompleted,…)` 经 FreeVar→spill cell→param 链→MakeClosure），但 flush 体内访问未传播到 goroutine 站点（accesses 不增）。断点不在函数值解析，而在**方法值接收者绑定 + 绑定包装器的站点传播**——属 C3。深度上限 8→12 实验无收益（已回退）。
