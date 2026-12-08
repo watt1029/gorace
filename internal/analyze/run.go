@@ -3,12 +3,43 @@ package analyze
 import (
 	"fmt"
 	"go/types"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 )
+
+// M9-B loopvar 策略（用户批准）：语言版本按 go.mod 声明判定；
+// 无模块上下文的独立目录默认旧共享 loopvar 语义（保守不漏）。
+//
+// 背景：go1.22+ 每迭代新实例语义由类型检查语言版本驱动。有 go.mod 时
+// go/packages 自动尊重声明版本；无 go.mod 时 module 模式直接加载失败，
+// 而 GOPATH 模式默认工具链新语义——pre-1.22 代码的共享 loopvar 真竞态
+// 会被语义性漏掉（探针：moby_27037 GOPATH 模式 0 报）。
+// 对策：向上查找 go.mod；找不到则用 overlay 注入 go1.21 的虚拟 go.mod
+// （不写目标目录磁盘），使加载成功且强制旧语义。
+func ensureModuleContext(pcfg *packages.Config, dir string) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return
+	}
+	for d := abs; ; {
+		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
+			return // 有模块上下文：尊重 go.mod 声明版本
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	pcfg.Overlay = map[string][]byte{
+		filepath.Join(abs, "go.mod"): []byte("module gorace_adhoc\n\ngo 1.21\n"),
+	}
+}
 
 // Run 执行 M2 流水线，dir 为目标 Go 模块/包目录。
 func Run(dir string, cfg Config) (*Result, error) {
@@ -19,6 +50,7 @@ func Run(dir string, cfg Config) (*Result, error) {
 		Dir:   dir,
 		Tests: true,
 	}
+	ensureModuleContext(pcfg, dir)
 	pkgs, err := packages.Load(pcfg, "./...")
 	if err != nil {
 		return nil, fmt.Errorf("load: %w", err)
