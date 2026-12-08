@@ -36,6 +36,27 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 			continue
 		}
 		var best *Issue
+		// M9-C1 单内核双预设（附录 C）：audit 预设下，启发式抑制不丢弃
+		// 候选，而是降级为 low + suppressed_by 保留；precise 预设照旧丢弃。
+		// 每根仍至多一条：high/medium 优先，无则取最优 low。零漏报暴露。
+		var bestLow *Issue
+		demote := func(a, b *Access, sa, sb int, reason string) {
+			if !cfg.IsAudit() {
+				return
+			}
+			iss := Issue{
+				LocKey:       a.Loc.Key(),
+				LocDesc:      res.describe(a.Loc),
+				Confidence:   "low",
+				Reason:       "疑似竞态，被启发式抑制降级保留（audit 预设，待 soundness 审查）",
+				SuppressedBy: reason,
+				A:            refOf(a, sa, sites),
+				B:            refOf(b, sb, sites),
+			}
+			if bestLow == nil {
+				bestLow = &iss
+			}
+		}
 		for i := 0; i < len(group); i++ {
 			// M5 R9：同一条写指令的多个并发实例自配对。嵌套 spawn 场景里
 			// "sink = i" 只有一条指令，但它随同一 go 语句的多个实例并发执行，
@@ -72,6 +93,7 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 				if sameSpawnOnly(a.Sites, b.Sites, sites) &&
 					freshPerInstance(a.Loc.Root, spawnInstrOf(sites[sa]), funcSites, sites) {
 					skippedFresh++
+					demote(a, b, sa, sb, "freshPerInstance(M4-A)")
 					continue
 				}
 				// 激活内局部对象（M4-B）：根分配在 F 的某次调用里且不逃逸，
@@ -79,6 +101,7 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 				// 的本线程上，程序顺序必然串行（或分属两次不同激活 = 两个对象）。
 				if activationLocalSkip(rt, a, b, sites, ct) {
 					skippedAct++
+					demote(a, b, sa, sb, "activationLocalSkip(M4-B)")
 					continue
 				}
 				// M6 R6-b：站点上下文对象身份护栏——两条访问在各自站点解析到
@@ -86,6 +109,7 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 				// 必然不是同一内存，抑制跨激活假共享。
 				if siteDisjoint(a, b, sa, sb, sr) {
 					skippedAct++
+					demote(a, b, sa, sb, "siteDisjoint(M6)")
 					continue
 				}
 				// M7 R6-e：绑定站点限制——把访问站点限制到根对象实际能到达
@@ -93,6 +117,7 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 				// 被多测试调用但具体对象只由单个测试传入的跨激活假共享。
 				if bindingSiteDisjoint(rt, a, b, sr) {
 					skippedAct++
+					demote(a, b, sa, sb, "bindingSiteDisjoint(M7)")
 					continue
 				}
 				// 所有站点组合都被 HB 覆盖才排除；任一组合无 HB 关系即保留候选
@@ -129,6 +154,8 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 		}
 		if best != nil {
 			issues = append(issues, *best)
+		} else if bestLow != nil {
+			issues = append(issues, *bestLow)
 		}
 	}
 	_ = skippedFresh
@@ -151,10 +178,21 @@ func dedupeIssues(issues []Issue) []Issue {
 	}
 	seen := map[[2]string]int{}
 	out := make([]Issue, 0, len(issues))
+	rank := func(c string) int {
+		switch c {
+		case "high":
+			return 3
+		case "medium":
+			return 2
+		case "low":
+			return 1
+		}
+		return 0
+	}
 	for _, iss := range issues {
 		k := key(iss)
 		if i, ok := seen[k]; ok {
-			if out[i].Confidence != "high" && iss.Confidence == "high" {
+			if rank(iss.Confidence) > rank(out[i].Confidence) {
 				out[i] = iss
 			}
 			continue

@@ -86,12 +86,13 @@ func (s LockSet) clone() LockSet {
 
 // Issue 一条竞态报告（每个内存位置至多一条）。
 type Issue struct {
-	LocKey     string    `json:"loc"`
-	LocDesc    string    `json:"loc_desc"`
-	Confidence string    `json:"confidence"` // high | medium
-	Reason     string    `json:"reason"`
-	A          AccessRef `json:"a"`
-	B          AccessRef `json:"b"`
+	LocKey       string    `json:"loc"`
+	LocDesc      string    `json:"loc_desc"`
+	Confidence   string    `json:"confidence"` // high | medium | low
+	Reason       string    `json:"reason"`
+	SuppressedBy string    `json:"suppressed_by,omitempty"` // low 档：命中的启发式抑制（audit 预设降级保留）
+	A            AccessRef `json:"a"`
+	B            AccessRef `json:"b"`
 }
 
 type AccessRef struct {
@@ -102,8 +103,12 @@ type AccessRef struct {
 }
 
 type Config struct {
-	Audit bool // 输出 medium 之外的低置信候选（M1 暂无 low 档）
+	Audit  bool   // 兼容旧开关：等价于 Preset="audit"
+	Preset string // "precise"（默认，CI 低噪声）| "audit"（零漏报审计，启发式抑制降级为 low）
 }
+
+// IsAudit 报告是否启用 audit 预设（单内核双预设，附录 C）。
+func (c Config) IsAudit() bool { return c.Preset == "audit" || c.Audit }
 
 type Result struct {
 	Issues []Issue        `json:"issues"`

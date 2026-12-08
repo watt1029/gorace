@@ -12,13 +12,14 @@ import (
 
 func main() {
 	jsonOut := flag.Bool("json", false, "以 JSON 输出")
-	audit := flag.Bool("audit", false, "审计模式（含低置信候选，M1 暂无）")
+	audit := flag.Bool("audit", false, "审计模式（等价 --preset=audit）")
+	preset := flag.String("preset", "precise", "预设：precise（CI 低噪声）| audit（零漏报审计，启发式抑制降级为 low）")
 	flag.Parse()
 	dir := flag.Arg(0)
 	if dir == "" {
 		dir = "."
 	}
-	res, err := analyze.Run(dir, analyze.Config{Audit: *audit})
+	res, err := analyze.Run(dir, analyze.Config{Audit: *audit, Preset: *preset})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gorace:", err)
 		os.Exit(2)
@@ -31,6 +32,9 @@ func main() {
 	}
 	for _, iss := range res.Issues {
 		fmt.Printf("[%s] %s: %s\n", iss.Confidence, iss.LocDesc, iss.Reason)
+		if iss.SuppressedBy != "" {
+			fmt.Printf("  suppressed_by: %s\n", iss.SuppressedBy)
+		}
 		fmt.Printf("  A: %s (%s, site#%d, spawned@%s)\n", iss.A.Pos, iss.A.Kind, iss.A.Site, iss.A.Spawn)
 		fmt.Printf("  B: %s (%s, site#%d, spawned@%s)\n", iss.B.Pos, iss.B.Kind, iss.B.Site, iss.B.Spawn)
 	}
