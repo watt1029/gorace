@@ -358,18 +358,62 @@ func containsSite(ss []int, s int) bool {
 	return false
 }
 
-// inLoop 判断块是否处于循环中：自身或任一支配者存在回边（边 x→s 为回边 iff s 支配 x）。
+// inLoop 判断块是否处于循环中。
+// M9-B4 修复：旧实现沿 Idom 链找"支配者发出的回边"，对 C 风格
+// for（回边来自 incr 块，incr 不在循环体的支配者链上）漏判 →
+// 循环内 spawn 不建克隆站点，同 go 语句多激活竞态整体漏报
+//（k8s_82550 探针：sites=2 无克隆）。改为标准自然环计算：
+// 回边 n→s（s 支配 n）的自然环 = {s} ∪ 不经 s 可达 n 的块集合。
+// 单线程分析，按函数缓存。
+var loopBlocksCache = map[*ssa.Function]map[*ssa.BasicBlock]bool{}
+
 func inLoop(b *ssa.BasicBlock) bool {
-	for x := b; x != nil; x = x.Idom() {
-		for _, s := range x.Succs {
-			for y := x; y != nil; y = y.Idom() {
-				if y == s {
-					return true
+	fn := b.Parent()
+	m, ok := loopBlocksCache[fn]
+	if !ok {
+		m = computeLoopBlocks(fn)
+		loopBlocksCache[fn] = m
+	}
+	return m[b]
+}
+
+func computeLoopBlocks(fn *ssa.Function) map[*ssa.BasicBlock]bool {
+	dominates := func(s, n *ssa.BasicBlock) bool {
+		for x := n; x != nil; x = x.Idom() {
+			if x == s {
+				return true
+			}
+		}
+		return false
+	}
+	inL := map[*ssa.BasicBlock]bool{}
+	for _, n := range fn.Blocks {
+		for _, s := range n.Succs {
+			if !dominates(s, n) {
+				continue // 非回边
+			}
+			loop := map[*ssa.BasicBlock]bool{s: true}
+			stack := []*ssa.BasicBlock{}
+			if !loop[n] {
+				loop[n] = true
+				stack = append(stack, n)
+			}
+			for len(stack) > 0 {
+				x := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				for _, p := range x.Preds {
+					if !loop[p] {
+						loop[p] = true
+						stack = append(stack, p)
+					}
 				}
+			}
+			for x := range loop {
+				inL[x] = true
 			}
 		}
 	}
-	return false
+	return inL
 }
 
 // protected 判断共同锁是否足以保护该访问对：

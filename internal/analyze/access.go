@@ -99,7 +99,25 @@ func extractAccesses(fset *token.FileSet, funcs map[*ssa.Function]bool,
 							emitA(fn, v, Loc{Root: l.Root, Field: l.Field + ".*"}, Read, false)
 						}
 					}
+				case *ssa.Range:
+					// M9-B3：range 遍历 map/slice 是对底层存储的读。
+					// 此前未建模 → flush 类"range 读 vs 写"竞态整体漏报
+					//（k8s_81148 / serving_3148 的读侧）。
+					for _, l := range res.resolve(v.X) {
+						emitA(fn, v, Loc{Root: l.Root, Field: l.Field + ".*"}, Read, false)
+					}
 				case *ssa.Call:
+					// M9-B3：builtin delete/clear 是 map 写。SSA 中它们是
+					// builtin Call 而非 MapUpdate，此前未发射写访问 →
+					// etcd_9446 / k8s_79631 的写侧整体缺失。
+					if bi, ok := v.Call.Value.(*ssa.Builtin); ok {
+						if (bi.Name() == "delete" || bi.Name() == "clear") && len(v.Call.Args) > 0 {
+							for _, l := range res.resolve(v.Call.Args[0]) {
+								emit(fn, v, Loc{Root: l.Root, Field: l.Field + ".*"}, Write)
+							}
+						}
+						continue
+					}
 					// M5 R10a：sync/atomic 访问。原子-原子同址不构成竞态；
 					// 原子与普通访问混用即竞态（Go 内存模型）。函数形式
 					// atomic.AddInt64(&n,…) 与方法形式 (*atomic.Int64).Add 同构。

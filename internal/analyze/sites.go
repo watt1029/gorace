@@ -2,10 +2,36 @@ package analyze
 
 import (
 	"go/token"
+	"go/types"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
+
+// isTestEntry 判定测试入口函数：Test/Benchmark/Fuzz 前缀 + 唯一形参
+// 为 *testing.T / *testing.B / *testing.F。
+func isTestEntry(fn *ssa.Function) bool {
+	name := fn.Name()
+	if !strings.HasPrefix(name, "Test") && !strings.HasPrefix(name, "Benchmark") && !strings.HasPrefix(name, "Fuzz") {
+		return false
+	}
+	if len(fn.Params) != 1 {
+		return false
+	}
+	pt, ok := fn.Params[0].Type().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := pt.Elem().(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	if obj.Pkg() == nil || obj.Pkg().Path() != "testing" {
+		return false
+	}
+	return obj.Name() == "T" || obj.Name() == "B" || obj.Name() == "F"
+}
 
 // closureEscapes 判断闭包值是否有 go 语句之外的使用（调用/传参/存储等）。
 func closureEscapes(mc *ssa.MakeClosure) bool {
@@ -123,6 +149,13 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 		// main / init 归属站点 0
 		if fn.Name() == "main" || fn.Name() == "init" {
 			entrySites[fn] = append(entrySites[fn], 0)
+		}
+		// M9-B2：测试入口种子（用户批准零漏报优先）。此前仅 main/init
+		// 有站点，TestXxx 函数体内的访问整体不可见（GoKer 全部内核以
+		// Test 为入口 → moby_27037/22941 等写侧漏报）。每个测试入口
+		// 独立站点（不与 main 共享站点 0，避免虚构 main↔test 顺序）。
+		if isTestEntry(fn) {
+			newSite(nil, nil, fn, fset.Position(fn.Pos()), "")
 		}
 		for _, b := range fn.Blocks {
 			for _, instr := range b.Instrs {

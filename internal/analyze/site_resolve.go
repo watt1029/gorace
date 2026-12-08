@@ -372,12 +372,21 @@ func rootIdentity(k string) string {
 }
 
 func containsAt(k string) bool {
+	hasAt := false
 	for i := 0; i < len(k); i++ {
+		if k[i] == '~' {
+			// M9-B： "~" 是 spill cell 指针加载的间接身份，可能转发到
+			// 共享 heap 对象（同一对象经不同访问路径会停在 cell 或穿透到
+			// heap，posID 不同）。间接身份不算完全具体化，护栏据此保守
+			// 不抑制，避免把共享对象按访问路径拆成不相交实例（k8s_77796/
+			// 89164 真竞态在 Test 入口种子后被误抑制的根因）。
+			return false
+		}
 		if k[i] == '@' {
-			return true
+			hasAt = true
 		}
 	}
-	return false
+	return hasAt
 }
 
 // rootBindingSites（M7 R6-e）计算根对象 rt 能到达函数 f 的运行站点集合：
