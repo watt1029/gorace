@@ -68,3 +68,16 @@ blocking 死锁内核（范围外）新增 4 报：cockroach_1055/35073、hugo_3
 | blocking 范围外报告 | 4 | 9 | +cockroach/1462×2、etcd/7902×2、syncthing/5795×1（记 FP 不门禁）|
 
 **C2 已诊断的剩余断点（留 C3）**：Until 链变体 88331/79631/81148/81091 的 funcTargets 已能解析到方法值绑定包装器（`go Until(p.flushBackoffQCompleted,…)` 经 FreeVar→spill cell→param 链→MakeClosure），但 flush 体内访问未传播到 goroutine 站点（accesses 不增）。断点不在函数值解析，而在**方法值接收者绑定 + 绑定包装器的站点传播**——属 C3。深度上限 8→12 实验无收益（已回退）。
+
+## 8. M9-C3a 传播修复 + 断点诊断修正（重要）
+
+**C3a（83e972f，已提交）**：合成方法值绑定包装器 `fn.Pkg==nil` 不在 funcs，其体内"包装器→真实方法"调用边从不构建。buildSites 改工作list，addEdge 发现的 Pkg==nil 合成目标纳入边构建（stdlib 体不分析防站点爆炸）。验证：k8s_88331 `flushBackoffQCompleted` 现获站点 {1,3}（此前无站点）。GoKer 检出数与 C2 一致、内核 14/14·heldout 21/21 全绿、gost 6·quic 7 精度中性（accesses 5449→5464、hb 9544→9970）。**传播修复是正确性基础设施，单独不解锁内核。**
+
+**诊断修正（推翻 C3 原假设）**：Until 链 race-class 漏报的真正断点**不是**方法值接收者绑定，而是更底层的 provenance 穿透缺口。逐层探针证实：
+1. flush/Pop/Len 函数均已获站点（C3a 后）；
+2. 但 `data.queue` 的 Len 读 / Pop 写**根本不在访问集**——`emitA` 因 `Root.Local==true` 跳过；
+3. 根解析停在局部变量：`rootDesc=h`（接口接收者形参）、`p.2~.0~.0 local=true`（Test 闭包局部 p）。
+
+根因：`p := createAndRunPriorityQueue()` 中 p 是持有**调用返回 heap 指针**的局部 Alloc，resolve 的 spill-cell 转发只认 `isFlowValue`（chan recv/map lookup/range），**call-return 不算 flow** → 不穿透到返回的 `&PriorityQueue{}` heap 对象 → 根判 Local → 字段访问整体被过滤。接口分发 `Interface.Pop()` 的接收者绑定虽存在（bindCall line 86），但实参链同样卡在此穿透缺口。
+
+**结论**：剩余 Until 链（88331/79631/81148/81091）及 serving_3148/istio_8144 等属 **C7 返回值流 + C4 接口接收者穿透**，需给 resolve 增加 call-return provenance 追踪（返回值的 heap 根并集，类比 chanSends 的 returnSends）。这是 resolver 级增强，须谨慎 soundness（避免把每调用独立局部对象误判共享爆 FP），留 M9-C4 专项，不在 C3 草率改 Local 判定。
