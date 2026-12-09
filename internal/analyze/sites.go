@@ -132,9 +132,29 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 	adj := map[*ssa.Function][]*ssa.Function{}
 	entrySites := map[*ssa.Function][]int{}
 
+	// M9-C3：调用目标闭包。合成方法值绑定包装器（fn.Pkg==nil）不在
+	// funcs 内，其体内"包装器→真实方法"的调用边此前从不构建，导致
+	// go Until(p.method,…) 的站点传播止于包装器、真实方法访问无站点
+	// （k8s_88331/79631/81148/81091 漏报）。改为工作list：凡 addEdge
+	// 发现的新目标函数都纳入边构建，保证间接调用链完整传播。
+	processed := map[*ssa.Function]bool{}
+	queued := map[*ssa.Function]bool{}
+	var queue []*ssa.Function
+	enqueue := func(fn *ssa.Function) {
+		if fn != nil && !queued[fn] {
+			queued[fn] = true
+			queue = append(queue, fn)
+		}
+	}
 	addEdge := func(from, to *ssa.Function) {
 		if from != nil && to != nil {
 			adj[from] = append(adj[from], to)
+			// 仅合成包装器（Pkg==nil：方法值绑定 thunk/接口 thunk）需补建
+			// 体内调用边；目标包函数已在初始队列，stdlib 体不分析（tainted
+			// 盲区，避免站点爆炸）。
+			if to.Pkg == nil {
+				enqueue(to)
+			}
 		}
 	}
 
@@ -146,6 +166,15 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 	}
 
 	for _, fn := range sortedFuncs(funcs) {
+		enqueue(fn)
+	}
+	for len(queue) > 0 {
+		fn := queue[0]
+		queue = queue[1:]
+		if processed[fn] {
+			continue
+		}
+		processed[fn] = true
 		// main / init 归属站点 0
 		if fn.Name() == "main" || fn.Name() == "init" {
 			entrySites[fn] = append(entrySites[fn], 0)
