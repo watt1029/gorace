@@ -81,3 +81,22 @@ blocking 死锁内核（范围外）新增 4 报：cockroach_1055/35073、hugo_3
 根因：`p := createAndRunPriorityQueue()` 中 p 是持有**调用返回 heap 指针**的局部 Alloc，resolve 的 spill-cell 转发只认 `isFlowValue`（chan recv/map lookup/range），**call-return 不算 flow** → 不穿透到返回的 `&PriorityQueue{}` heap 对象 → 根判 Local → 字段访问整体被过滤。接口分发 `Interface.Pop()` 的接收者绑定虽存在（bindCall line 86），但实参链同样卡在此穿透缺口。
 
 **结论**：剩余 Until 链（88331/79631/81148/81091）及 serving_3148/istio_8144 等属 **C7 返回值流 + C4 接口接收者穿透**，需给 resolve 增加 call-return provenance 追踪（返回值的 heap 根并集，类比 chanSends 的 returnSends）。这是 resolver 级增强，须谨慎 soundness（避免把每调用独立局部对象误判共享爆 FP），留 M9-C4 专项，不在 C3 草率改 Local 判定。
+
+## 9. M9-C4 返回值流：两方案均未能安全解锁 race-class（负结果，已回退）
+
+目标：消除 Until 链 race-class 漏报（88331/79631/81148/81091）。C3a 后函数已获站点，但字段访问因 Root.Local 被过滤；C4 尝试 call-return 穿透，试了两条路：
+
+**方案 A：synth 每调用点转发（isCallResult spill-cell 转发到 resolve(Call)=synth 根）**
+- 字段访问成功发射（88331 accesses 19→22），但读写根身份不匹配：读侧根=synth:调用点(PriorityQueue)，写侧根=complit(data 字面量) → 不同根不配对，Until 链仍 0。
+- 全量回归：nonblocking +istio/8967（**Misuse channel 类，范围外，非 race-class**）、blocking +cockroach/7504（范围外）；**race-class 检出零变化（仍 11/26）**。
+- 真实项目 FP 爆炸：**gost 6→8（+2）、quic 7→18（+11）**。根因：synth 根非 heap Alloc，freshPerInstance 新鲜度护栏无法证明每调用独立 → 每调用局部对象被暴露成跨实例假共享。
+- 结论：+13 真实项目 FP 换 0 race-class 收益，纯噪声，**回退**。
+
+**方案 B：returnRoots（resolve(Call)→被调函数实际返回对象根）**
+- 在 buildFlow 收集 Return 操作数、resolveInner 加 Call 分支穿透到 callee 返回根。
+- 结果 accesses 反而回落（88331 22→19）：Return 操作数常是局部 spill cell（`q := NewX(); return q` 的 q），resolve(cell) 落 Alloc Local 根（转发只发生在 UnOp 加载点，不在把 cell 当 Return 操作数解析时）→ 字段访问重新被过滤。
+- 结论：需先把 Return 操作数经加载转发到 heap 对象，且与指针字段 points-to 对齐，**回退**。
+
+**根本断点（精确）**：Until 链 race-class 漏报的真正解锁需要**跨指针字段间接的对象身份对齐**——读侧 `p.podBackoffQ.data.queue`（p→PriorityQueue 根）与写侧 `h.queue`（h→data 根）必须解析到同一 heap 对象。当前 resolver 用"provenance 根 + 字段路径 + ~ 间接标记"，指针字段加载不穿透到目标对象根（M6 soundness 修复又拒绝含 ~ 的间接身份键），导致同一对象经不同路径访问得到不同根。这是 **points-to / 对象身份建模**问题（M8-B 未竟 + M9-D 范畴），非 call-return 转发可增量解决；且任何放宽须保留每调用新鲜度否则 FP 爆炸（方案 A 实证）。
+
+**建议**：把"对象身份对齐 + 返回值/指针字段 points-to"立为 M9-D 专项（与 M8-B 身份 narrowing 合并），先在小内核集验证身份对齐与新鲜度共存，再推真实项目。不在 C4 草率放宽 Local/转发判定。
