@@ -1,7 +1,6 @@
 package analyze
 
 import (
-	"os"
 	"fmt"
 	"go/types"
 	"sort"
@@ -19,9 +18,6 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 	byRoot := map[*Root][]*Access{}
 	for _, a := range accesses {
 		byRoot[a.Loc.Root] = append(byRoot[a.Loc.Root], a)
-		if os.Getenv("GORACE_DBG") != "" && a.Pos.Line>0 && a.Pos.Line<50 && !strings.Contains(res.describe(a.Loc),"init") {
-			fmt.Fprintf(os.Stderr, "ACC %s L%d field=%s sites=%v root=%p desc=%s\n", a.Kind, a.Pos.Line, a.Loc.Field, a.Sites, a.Loc.Root, res.describe(a.Loc))
-		}
 	}
 
 	// 包级全局若只在 init（含全局变量初始化）中写入，运行期即只读：
@@ -35,7 +31,16 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 	sr := newSiteResolver(res, funcSites, sites)
 
 	var issues []Issue
-	for rt, group := range byRoot {
+	// M9-D：按根 ID 排序迭代，确保 best 选择与抑制谓词求值顺序确定。
+	// （报告非确定性的根因是 funcSites 站点切片的 map 迭代序，已在 sites.go
+	// 排序修复；此处排序为配对/去重层的确定性兜底。）
+	roots := make([]*Root, 0, len(byRoot))
+	for rt := range byRoot {
+		roots = append(roots, rt)
+	}
+	sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })
+	for _, rt := range roots {
+		group := byRoot[rt]
 		if initOnly[rt] {
 			continue
 		}

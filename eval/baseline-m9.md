@@ -137,3 +137,30 @@ blocking 死锁内核（范围外）新增 4 报：cockroach_1055/35073、hugo_3
 | quic-go | 7 | 16 | +9 FP |
 
 FP 上升按用户"零漏报优先、FP 不设门禁"政策如实记录。剩余 10 例 race-class FN：cockroach/4407、grpc/3090、istio/8144、istio/8214、kubernetes/13058、79631、81148、88331、moby/22941、serving/3148（Until 链残余需更深层字段链对齐 + C4 接口动态类型 + C9 wg 内部状态）。
+
+## 12. M9-D 收尾质量修复：报告非确定性根因与修复
+
+收尾验证发现 M9-D 在大项目 gost 上报告数抖动（precise 多次运行 26/24/24/141/308…），而访问集稳定（sites=487 accesses=10033 shared_locs=3056 ×4 不变）、C3 二进制 gost 确定（6×3）、M9-D 小内核确定（1×3）。soundness 工具结果必须确定，合入前必修。
+
+**定位（实证二分）**：
+- 访问集稳定 → resolve/extractAccesses 确定，抖动在 detect 配对/抑制层。
+- audit 预设近确定（530/531），precise 剧抖 → 抖动在启发式抑制谓词（precise 丢弃、audit 保留 low）。
+- env 门控逐谓词禁用二分：禁 siteDisjoint → 173×3 确定；禁 bindingSiteDisjoint → 仍抖；**siteDisjoint 是唯一非确定性源**。
+- siteDisjoint 调 distinctSites(a.Sites, b.Sites) 取首个相异站点对 sa/sb，再 resolveAt 具体化。追到 **sites.go buildSites 把 funcSites 的 map[int]bool 转 []int 时 `for s := range set` 迭代序随机** → funcSites[fn] 切片序抖动 → a.Sites 序抖动 → distinctSites 选不同 sa/sb → siteDisjoint 解析到不同站点实例 → 抑制结果抖动。M9-D 更多根/更大访问集使 gost 触发该路径，C3 较小未暴露。
+
+**修复**：
+- **sites.go（根因）**：funcSites 转切片时 sort.Ints 排序，a.Sites 序确定 → distinctSites/siteDisjoint 确定。
+- **hb.go（防御）**：collectCallSites 按函数 RelString 排序、byCallee/perSite 迭代排序，HB 边入图序确定（近 maxHBNodes 上限时稳健）。
+- **detect.go（兜底+清理）**：byRoot 按根 ID 排序迭代（best 选择/谓词求值序确定）；移除收尾期残留的 GORACE_DBG 调试块与 env 门控、未用 os 导入。
+
+**修复后验证（全部确定）**：
+| 项 | 结果 |
+|---|---|
+| gost precise ×6 | 27/27/27/27/27/27 |
+| quic-go ×3 | 16/16/16 |
+| 内核 | 14/14，precision/recall 100% |
+| heldout | 21/21，100%/100% |
+| GoKer 103 例 | 与 M9-D 逐例一致（diff=0），race-class 16/26 保持 |
+| 双预设不变量 precise⊆audit（gost）| precise=27 ⊆ audit=531，missing=0 |
+
+注：第 11 节表中 gost=20 为非确定期单次运行值；**确定后 gost precise 稳定为 27**（quic 16 不变）。FP 按政策如实记录、不设门禁。GoKer 小内核本就确定，召回 16/26 不受影响。

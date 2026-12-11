@@ -3,6 +3,7 @@ package analyze
 import (
 	"go/token"
 	"go/types"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -300,9 +301,14 @@ func buildSites(fset *token.FileSet, res *resolver, funcs map[*ssa.Function]bool
 
 	out := map[*ssa.Function][]int{}
 	for fn, set := range funcSites {
+		// M9-D：站点切片排序，消除 map 迭代序导致的 a.Sites 顺序抖动
+		// （distinctSites 选取的 sa/sb 随之确定，siteDisjoint 结果确定）。
+		ss := make([]int, 0, len(set))
 		for s := range set {
-			out[fn] = append(out[fn], s)
+			ss = append(ss, s)
 		}
+		sort.Ints(ss)
+		out[fn] = ss
 	}
 
 	// M2 循环展开 k=2 + M5 R9 多实例传播：

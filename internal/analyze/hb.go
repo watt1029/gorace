@@ -1,12 +1,9 @@
 package analyze
 
 import (
-
-
-
-
 	"fmt"
 	"go/token"
+	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -239,7 +236,20 @@ type callSiteRec struct {
 // collectCallSites 汇总站点上下文中的调用点（用于站内跨函数/入口传递边）。
 func collectCallSites(funcSites map[*ssa.Function][]int, invoke map[*ssa.CallCommon][]*ssa.Function) map[*ssa.Function][]callSiteRec {
 	out := map[*ssa.Function][]callSiteRec{}
-	for fn, ss := range funcSites {
+	// M9-D：按函数排序迭代，确保 recs 顺序确定（消除 HB 边构建非确定性）。
+	fns := make([]*ssa.Function, 0, len(funcSites))
+	for fn := range funcSites {
+		fns = append(fns, fn)
+	}
+	sort.Slice(fns, func(i, j int) bool {
+		ki, kj := fns[i].RelString(nil), fns[j].RelString(nil)
+		if ki != kj {
+			return ki < kj
+		}
+		return fns[i].Pos() < fns[j].Pos()
+	})
+	for _, fn := range fns {
+		ss := funcSites[fn]
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
 				c, ok := in.(*ssa.Call)
@@ -324,6 +334,18 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 	}
 
 	byCallee := collectCallSites(funcSites, invoke)
+	// M9-D：callee 排序迭代，HB 边入图顺序确定（近 maxHBNodes 上限时尤为关键）。
+	calleesSorted := make([]*ssa.Function, 0, len(byCallee))
+	for callee := range byCallee {
+		calleesSorted = append(calleesSorted, callee)
+	}
+	sort.Slice(calleesSorted, func(i, j int) bool {
+		ki, kj := calleesSorted[i].RelString(nil), calleesSorted[j].RelString(nil)
+		if ki != kj {
+			return ki < kj
+		}
+		return calleesSorted[i].Pos() < calleesSorted[j].Pos()
+	})
 
 	// 指令 → 访问表（R4 每迭代新鲜度判定用）。
 	accByInstr := map[ssa.Instruction][]*Access{}
@@ -354,12 +376,19 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 
 	// 2. 站内跨函数调用边（callee 在该站点仅一个调用点时；否则可能假 HB）
 	if g.size() <= maxHBNodes {
-		for callee, recs := range byCallee {
+		for _, callee := range calleesSorted {
+			recs := byCallee[callee]
 			perSite := map[int][]ssa.Instruction{}
 			for _, r := range recs {
 				perSite[r.site] = append(perSite[r.site], r.in)
 			}
-			for s, cs := range perSite {
+			sitesSorted := make([]int, 0, len(perSite))
+			for s := range perSite {
+				sitesSorted = append(sitesSorted, s)
+			}
+			sort.Ints(sitesSorted)
+			for _, s := range sitesSorted {
+				cs := perSite[s]
 				if len(cs) != 1 {
 					continue
 				}
@@ -476,10 +505,11 @@ func buildHB(accesses []*Access, events []*SyncEvent, funcSites map[*ssa.Functio
 			// 这补上了"闭包内写 → 经本地闭包直调 → 之后才 spawn"的偏序
 			// （gost tcpipForwardRequest 的 t.Port 即此类）。只取该被调方在
 			// 本站点唯一调用点，避免把别处的调用混进来造成假 HB。
-			for callee, recs := range byCallee {
+			for _, callee := range calleesSorted {
 				if callee == fn {
 					continue
 				}
+				recs := byCallee[callee]
 				perSite := map[int]int{}
 				for _, r := range recs {
 					perSite[r.site]++
