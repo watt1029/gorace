@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"os"
 	"fmt"
 	"go/types"
 	"sort"
@@ -18,6 +19,9 @@ func detect(accesses []*Access, sites []*Site, funcSites map[*ssa.Function][]int
 	byRoot := map[*Root][]*Access{}
 	for _, a := range accesses {
 		byRoot[a.Loc.Root] = append(byRoot[a.Loc.Root], a)
+		if os.Getenv("GORACE_DBG") != "" && a.Pos.Line>0 && a.Pos.Line<50 && !strings.Contains(res.describe(a.Loc),"init") {
+			fmt.Fprintf(os.Stderr, "ACC %s L%d field=%s sites=%v root=%p desc=%s\n", a.Kind, a.Pos.Line, a.Loc.Field, a.Sites, a.Loc.Root, res.describe(a.Loc))
+		}
 	}
 
 	// 包级全局若只在 init（含全局变量初始化）中写入，运行期即只读：

@@ -28,6 +28,9 @@ type resolver struct {
 	storeIdx   map[string][]*ssa.Function // Loc.Key → 存入该位置的闭包函数
 	fieldIdx   map[string][]*ssa.Function // 类型+字段序号 → 闭包（容器中转根不一致时回退）
 	storeBuilt bool
+	// M9-D：指针字段 points-to。字段地址 Loc.Key → 存入该指针字段的值。
+	fieldTargets map[string][]ssa.Value
+	fieldBuilt   bool
 	// M5 R11：容器元素流。chan/map 中传入的对象与取出的值共享根。
 	flowBuilt bool
 	chanSends map[string][]ssa.Value // chanKey → send 的值
@@ -46,6 +49,7 @@ func newResolver(fset *token.FileSet, funcs map[*ssa.Function]bool, invoke map[*
 		allFuncs:     funcs,
 		storeIdx:     map[string][]*ssa.Function{},
 		fieldIdx:     map[string][]*ssa.Function{},
+		fieldTargets: map[string][]ssa.Value{},
 		chanSends:    map[string][]ssa.Value{},
 		mapStores:    map[string][]ssa.Value{},
 	}
@@ -280,6 +284,12 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 			_ = p
 			rt.Local = true
 		}
+		// M9-D：NaiveForm 不做逃逸分析，return &T{} 的 complit Alloc
+		// Heap=false 会被误判 Local（Until 链簇漏报根因）。经 Return 逃逸
+		// （直接或经一层加载）的分配视为共享对象，覆盖 Local 判定。
+		if rt.Local && allocEscapesReturn(x) {
+			rt.Local = false
+		}
 		return []Loc{{Root: rt}}
 	case *ssa.Global:
 		id := x.Name()
@@ -340,19 +350,39 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 				if refs := a.Referrers(); refs != nil {
 					var vals []ssa.Value
 					allFlow := true
+					allFlowOrCall := true
 					for _, rr := range *refs {
 						if st, ok := rr.(*ssa.Store); ok && st.Addr == a {
 							vals = append(vals, st.Val)
 							if !isFlowValue(st.Val) {
 								allFlow = false
 							}
+							if !isFlowValue(st.Val) && !isCallResult(st.Val) {
+								allFlowOrCall = false
+							}
 						}
 					}
-					if len(vals) > 0 && (allFlow || sentCell(a)) {
+					// M9-D：单存 cell 转发到存入值（cell 内容恰为该值，sound）。
+					// 穿透中间加载/Alloc/Call 链到构造器 heap 对象；Local 目标仍被
+					// emitA 过滤，heap 目标交新鲜度护栏。sync/channel cell 除外
+					//（其身份由 chanLocs/同步索引专管，转发会扰动 channel HB）。
+					singleOK := len(vals) == 1 && !isSyncOrChan(a.Type())
+					if singleOK || (len(vals) > 0 && (allFlow || sentCell(a) || allFlowOrCall)) {
 						return r.union(vals)
 					}
 				}
 				return r.resolve(x.X) // &local 的解引用即 local 本身
+			}
+			// M9-D：指针字段加载穿透到存入该字段的对象根。
+			if _, ok := x.X.(*ssa.FieldAddr); ok {
+				r.buildFieldTargets()
+				var vs []ssa.Value
+				for _, l := range r.resolve(x.X) {
+					vs = append(vs, r.fieldTargets[l.Key()]...)
+				}
+				if len(vs) > 0 {
+					return r.union(vs)
+				}
 			}
 			var out []Loc
 			for _, l := range r.resolve(x.X) {
@@ -443,6 +473,45 @@ func (r *resolver) resolveInner(v ssa.Value) []Loc {
 		return r.resolve(x.X)
 	case *ssa.Const:
 		return nil
+	case *ssa.Call:
+		// M9-D：Call 具体化（镜像 site_resolve 有限回传）。跟随静态被调
+		// return 值，把不透明 Call 结果具体化到构造器 heap Alloc。
+		if !x.Call.IsInvoke() {
+			if f := x.Call.StaticCallee(); f != nil {
+				var rets []ssa.Value
+				for _, b := range f.Blocks {
+					for _, in := range b.Instrs {
+						if rt, ok := in.(*ssa.Return); ok && len(rt.Results) > 0 {
+							rets = append(rets, rt.Results[0])
+						}
+					}
+				}
+				var fwd []ssa.Value
+				for _, ret := range rets {
+					if a, ok := ret.(*ssa.Alloc); ok && a.Referrers() != nil {
+						var sv ssa.Value
+						n := 0
+						for _, rr := range *a.Referrers() {
+							if st, ok := rr.(*ssa.Store); ok && st.Addr == a {
+								sv = st.Val
+								n++
+							}
+						}
+						if n == 1 {
+							fwd = append(fwd, sv)
+							continue
+						}
+					}
+					fwd = append(fwd, ret)
+				}
+				if len(fwd) > 0 {
+					if ls := r.union(fwd); len(ls) > 0 {
+						return ls
+					}
+				}
+			}
+		}
+		return []Loc{{Root: r.root("synth:"+r.posID(x), x.Type(), x)}}
 	default:
 		// 不透明值（Call 结果等）：以定义点为合成根，保守 may-alias。
 		return []Loc{{Root: r.root("synth:"+r.posID(v), v.Type(), v)}}
@@ -629,6 +698,31 @@ func (r *resolver) storedCallee(v ssa.Value) *ssa.Function {
 	return nil
 }
 
+// buildFieldTargets 惰性建立指针字段 points-to 索引（M9-D）。
+func (r *resolver) buildFieldTargets() {
+	if r.fieldBuilt {
+		return
+	}
+	r.fieldBuilt = true
+	for _, fn := range sortedFuncs(r.allFuncs) {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				st, ok := in.(*ssa.Store)
+				if !ok {
+					continue
+				}
+				fa, ok := st.Addr.(*ssa.FieldAddr)
+				if !ok || !pointerLike(fa.Type()) {
+					continue
+				}
+				for _, l := range r.resolve(st.Addr) {
+					r.fieldTargets[l.Key()] = append(r.fieldTargets[l.Key()], st.Val)
+				}
+			}
+		}
+	}
+}
+
 // buildFlow 惰性建立容器元素流索引（chan send / map store）。
 func (r *resolver) buildFlow() {
 	if r.flowBuilt {
@@ -707,6 +801,51 @@ func isFlowValue(v ssa.Value) bool {
 		case *ssa.Select, *ssa.Next:
 			return true
 		}
+	}
+	return false
+}
+
+// allocEscapesReturn：NaiveForm 下 Alloc.Heap 不可靠。经 Return 逃逸
+// （直接或经一层加载）的分配视为共享，覆盖误判 Local。M9-D。
+func allocEscapesReturn(a *ssa.Alloc) bool {
+	refs := a.Referrers()
+	if refs == nil {
+		return false
+	}
+	returned := func(v ssa.Value) bool {
+		if v.Referrers() == nil {
+			return false
+		}
+		for _, rr := range *v.Referrers() {
+			if rt, ok := rr.(*ssa.Return); ok {
+				for _, res := range rt.Results {
+					if res == v {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if returned(a) {
+		return true
+	}
+	for _, rr := range *refs {
+		if u, ok := rr.(*ssa.UnOp); ok && u.Op == token.MUL && returned(u) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCallResult：值是函数调用结果（含多返回 Extract）。M9-D。
+func isCallResult(v ssa.Value) bool {
+	switch x := v.(type) {
+	case *ssa.Call:
+		return true
+	case *ssa.Extract:
+		_, ok := x.Tuple.(*ssa.Call)
+		return ok
 	}
 	return false
 }

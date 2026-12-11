@@ -116,3 +116,24 @@ blocking 死锁内核（范围外）新增 4 报：cockroach_1055/35073、hugo_3
 - 即：逃逸修复解决了"访问被过滤"，但"读写经不同路径访问同一对象须得到同一根"还需 Call 具体化彻底穿透返回链 + 字段键一致化。
 
 **结论与下一步**：回退（无召回收益不提交，避免 +5FP 噪声）。但 NaiveForm Heap 根因是确凿突破。M9-D 续做：① Call 具体化沿返回链彻底转发到构造器 heap Alloc（穿透中间局部 cell）；② fieldTargets 键与读侧路径一致化（或读侧也具体化到 complit）；③ 小内核验证读写根对齐后再推真实项目。逃逸覆盖本身是正确性修复，待身份对齐完成后一并提交。
+
+## 11. M9-D 收尾成功：race-class 11→16/26（FN 57.7%→38.5%）
+
+在第 10 节诊断基础上完成最后一步对齐，三件协同 + 两处关键修正：
+- **allocEscapesReturn**：NaiveForm 不做逃逸分析，经 Return 逃逸（直接/经一层加载）的分配覆盖误判 Local。
+- **Call 具体化**：镜像 site_resolve 有限回传 + 返回 cell 单存转发，把 Call 结果具体化到构造器 heap Alloc。
+- **指针字段 points-to**（fieldTargets）：指针字段加载穿透到存入对象根。
+- **修正①单存 cell 无条件转发**：q_cell 存的是中间 UnOp 加载（非 Call），allFlowOrCall 不转发；改为单存（n==1）即转发到存入值（sound：cell 内容恰为该值），穿透中间加载/Alloc/Call 链。
+- **修正②sync/channel cell 除外**：单存转发把 ch cell 转到 make(chan) synth 根会扰动 channel HB（15-chan-sync 已知 TN 误报）；isSyncOrChan(a.Type()) 的 cell 交 chanLocs/同步索引专管，不转发。
+
+**最终回归（precise 预设）**：
+| 指标 | M9-C3 | M9-D | 说明 |
+|---|---|---|---|
+| race-class 检出 | 11/26 | **16/26** | +49404/81091/82239/82550/serving_6472（全 Data race TP）|
+| race-class FN | 57.7% | **38.5%** | |
+| 内核 | 14/14 | 14/14 | precision/recall 100%（15-chan-sync TN 修复后全绿）|
+| heldout | 21/21 | 21/21 | 100%/100% |
+| gost | 6 | 20 | +14 FP（单存转发暴露每调用对象，新鲜度未尽抑）|
+| quic-go | 7 | 16 | +9 FP |
+
+FP 上升按用户"零漏报优先、FP 不设门禁"政策如实记录。剩余 10 例 race-class FN：cockroach/4407、grpc/3090、istio/8144、istio/8214、kubernetes/13058、79631、81148、88331、moby/22941、serving/3148（Until 链残余需更深层字段链对齐 + C4 接口动态类型 + C9 wg 内部状态）。
