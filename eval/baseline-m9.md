@@ -100,3 +100,19 @@ blocking 死锁内核（范围外）新增 4 报：cockroach_1055/35073、hugo_3
 **根本断点（精确）**：Until 链 race-class 漏报的真正解锁需要**跨指针字段间接的对象身份对齐**——读侧 `p.podBackoffQ.data.queue`（p→PriorityQueue 根）与写侧 `h.queue`（h→data 根）必须解析到同一 heap 对象。当前 resolver 用"provenance 根 + 字段路径 + ~ 间接标记"，指针字段加载不穿透到目标对象根（M6 soundness 修复又拒绝含 ~ 的间接身份键），导致同一对象经不同路径访问得到不同根。这是 **points-to / 对象身份建模**问题（M8-B 未竟 + M9-D 范畴），非 call-return 转发可增量解决；且任何放宽须保留每调用新鲜度否则 FP 爆炸（方案 A 实证）。
 
 **建议**：把"对象身份对齐 + 返回值/指针字段 points-to"立为 M9-D 专项（与 M8-B 身份 narrowing 合并），先在小内核集验证身份对齐与新鲜度共存，再推真实项目。不在 C4 草率放宽 Local/转发判定。
+
+## 10. M9-D 小内核验证：找到真正根因（NaiveForm 逃逸），但身份对齐仍差一步（已回退）
+
+合并 M8-B 身份 narrowing，按用户要求先小内核验证。实现三件：① allocEscapesReturn 逃逸覆盖；② Call 具体化（镜像 site_resolve 有限回传 + 返回 cell 单存转发）；③ 指针字段 points-to 转发（fieldTargets）。
+
+**突破：找到 Until 链簇的真正根因**
+- gorace 用 `ssa.InstantiateGenerics|ssa.NaiveForm` 建 SSA（run.go:96）。**NaiveForm 不做逃逸分析**，`return &PriorityQueue{}` 的 complit Alloc **Heap=false**（探针实证：60:25/68:34/31:22 全 heap=false）。
+- resolveInner Alloc  case 依 `!x.Heap` 判 Local → 构造器返回的对象被误判 Local → emitA 过滤其全部字段访问。这才是 Until 链（及多数 C7 返回值流）漏报的**底层根因**，比之前判断的"call-return 转发"更根本。
+- 修复 allocEscapesReturn：经 Return 逃逸（直接或经一层加载）的分配覆盖 Local=false。生效后 88331 accesses 19→31、79631 18→28、81148 22→38、82239 22→40、serving_3148 31→43——**字段访问全面发射**。内核 14/14、heldout 21/21 全绿（**新鲜度与逃逸覆盖共存**）。
+
+**仍差一步：根身份未对齐（零召回收益）**
+- 全量 GoKer 检出与 C3 **完全一致**（nonblocking/blocking 零变化）；gost 6→7（+1FP）、quic 7→11（+4FP）。
+- 断点精确：读侧 `p.podBackoffQ.data.queue` 根停在**中间局部 cell**（q cell @68:34，field .2~.0~.0），写侧 `h.queue` 根=data complit。Call 具体化对 createAndRunPriorityQueue 返回 q cell 而非彻底转发到 NewPriorityQueue 的 complit（60:25）；fieldTargets 按 complit 根键控，读侧经 q cell 路径键不一致 → 字段转发不触发 → 读写根不配对。
+- 即：逃逸修复解决了"访问被过滤"，但"读写经不同路径访问同一对象须得到同一根"还需 Call 具体化彻底穿透返回链 + 字段键一致化。
+
+**结论与下一步**：回退（无召回收益不提交，避免 +5FP 噪声）。但 NaiveForm Heap 根因是确凿突破。M9-D 续做：① Call 具体化沿返回链彻底转发到构造器 heap Alloc（穿透中间局部 cell）；② fieldTargets 键与读侧路径一致化（或读侧也具体化到 complit）；③ 小内核验证读写根对齐后再推真实项目。逃逸覆盖本身是正确性修复，待身份对齐完成后一并提交。
